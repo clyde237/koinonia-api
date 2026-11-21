@@ -86,3 +86,16 @@ Le test d’intégration contacte réellement la branche de développement. Il u
 Les contrôles TypeScript du mobile et de l’API, la compilation de l’API et l’export Android ont réussi. Les tests unitaires passent. Sur les services réels de la branche dev, l’inscription, la reconnexion, la déconnexion, la validation JWT/JWKS, le refus d’un mauvais mot de passe, le changement de mot de passe, la sauvegarde/relecture du profil et le cycle d’une photo privée ont été vérifiés. Les points d’entrée de vérification et de récupération refusent un code OTP invalide.
 
 La réception d’un vrai e-mail et le parcours complet dans Expo Go sur le téléphone ne sont pas vérifiés depuis cet environnement. Démarrer l’API sur le PC et tester l’application avec une adresse e-mail qui vous appartient.
+
+### Médias des Breakfasts
+
+Placez les enregistrements sur le volume persistant de l’API, sous
+`DATA_DIR/breakfasts/<identifiant>/video.mp4` et/ou
+`DATA_DIR/breakfasts/<identifiant>/audio.mp3`. Par exemple, le Breakfast
+« La paix au milieu du bruit » utilise l’identifiant `peace`. Pour une
+lecture progressive, encodez les vidéos en MP4 H.264/AAC avec l’index
+au début du fichier (option `faststart` dans FFmpeg).
+
+Le catalogue publie les liens des médias déposés. La lecture et le
+téléchargement utilisent le même fichier et acceptent les plages d’octets.
+Le PDF est généré à partir du texte de chaque Breakfast.

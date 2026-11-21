@@ -1,101 +1,92 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  getAllBreakfasts,
-  getTodayBreakfast,
-  getBreakfastById,
-  generateBreakfastPdfBuffer,
-  generateSampleAudioBuffer,
-  generateSampleVideoBuffer,
-} from '../src/breakfasts.js';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createApp } from '../src/app.js';
+import { generateBreakfastPdfBuffer, getBreakfastById } from '../src/breakfasts.js';
 
-test('Breakfasts API - retrieves list and today featured breakfast', () => {
-  const all = getAllBreakfasts('http://localhost:3000');
-  assert.ok(all.length >= 4);
-  assert.equal(all[0].id, 'peace');
-  assert.equal(all[0].format, 'both');
-  assert.ok(all[0].videoUrl?.includes('/api/breakfasts/peace/download/video'));
-  assert.ok(all[0].audioUrl?.includes('/api/breakfasts/peace/download/audio'));
-  assert.ok(all[0].pdfUrl?.includes('/api/breakfasts/peace/download/pdf'));
-
-  const today = getTodayBreakfast('http://localhost:3000');
-  assert.equal(today.id, 'peace');
-  assert.ok(today.title.length > 0);
-  assert.ok(today.scriptureRef.length > 0);
-});
-
-test('Breakfasts API - generates compliant PDF document', () => {
+test('Breakfasts API generates a PDF from the meditation', () => {
   const item = getBreakfastById('peace')!;
-  assert.ok(item);
-  const pdfBuffer = generateBreakfastPdfBuffer(item);
-
-  assert.ok(Buffer.isBuffer(pdfBuffer));
-  assert.ok(pdfBuffer.length > 300, 'PDF buffer must have valid size');
-  const pdfStr = pdfBuffer.toString('utf8');
-  assert.ok(pdfStr.startsWith('%PDF-1.4'));
-  assert.ok(pdfStr.includes('%%EOF'));
-  assert.ok(pdfStr.includes('/Type /Catalog'));
-  assert.ok(pdfStr.includes('Koinonia'));
+  const pdf = generateBreakfastPdfBuffer(item).toString('utf8');
+  assert.ok(pdf.startsWith('%PDF-1.4'));
+  assert.ok(pdf.includes('%%EOF'));
+  assert.ok(pdf.includes('/Type /Catalog'));
+  assert.ok(pdf.includes(item.title));
 });
 
-test('Breakfasts API - generates valid audio and video sample buffers', () => {
-  const item = getBreakfastById('peace')!;
-  assert.ok(item);
+test('Breakfasts API exposes available media and serves the same bytes for playback and download', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'koinonia-breakfasts-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, 'breakfasts', 'peace');
+  const video = Buffer.from('0123456789abcdef');
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'video.mp4'), video);
+  await writeFile(join(directory, 'audio.mp3'), Buffer.alloc(0));
 
-  const audioBuf = generateSampleAudioBuffer(item);
-  assert.ok(Buffer.isBuffer(audioBuf));
-  assert.equal(audioBuf.slice(0, 3).toString('utf8'), 'ID3');
-
-  const videoBuf = generateSampleVideoBuffer(item);
-  assert.ok(Buffer.isBuffer(videoBuf));
-  assert.equal(videoBuf.slice(4, 8).toString('utf8'), 'ftyp');
-});
-
-test('Breakfasts API HTTP routes return expected payload and content headers', async () => {
-  const dummyPool = {} as any;
-  const dummyVerifier = (async () => 'user_123') as any;
   const app = createApp({
     config: {
       origins: ['http://localhost:8081'],
       API_URL: 'http://localhost:3000',
+      DATA_DIR: root,
       PORT: 3000,
       NODE_ENV: 'test',
-    } as any,
-    pool: dummyPool,
-    verifyIdentity: dummyVerifier,
+    } as Parameters<typeof createApp>[0]['config'],
+    pool: {} as Parameters<typeof createApp>[0]['pool'],
+    verifyIdentity: async () => 'user_123',
   });
 
-  // GET /api/breakfasts
-  const listRes = await app.request('/api/breakfasts');
-  assert.equal(listRes.status, 200);
-  const listJson = await listRes.json();
-  assert.ok(Array.isArray(listJson));
-  assert.ok(listJson.length >= 4);
+  const list = await app.request('/api/breakfasts');
+  assert.equal(list.status, 200);
+  const catalogue = await list.json();
+  assert.equal(catalogue.length, 4);
 
-  // GET /api/breakfasts/today
-  const todayRes = await app.request('/api/breakfasts/today');
-  assert.equal(todayRes.status, 200);
-  const todayJson = await todayRes.json();
-  assert.equal(todayJson.id, 'peace');
+  const today = await app.request('/api/breakfasts/today');
+  assert.equal(today.status, 200);
+  const daily = await today.json();
+  assert.equal(daily.id, 'peace');
+  assert.equal(daily.videoUrl, 'http://localhost:3000/api/breakfasts/peace/media/video');
+  assert.equal(daily.videoUrl, catalogue[0].videoUrl);
+  assert.equal(daily.audioUrl, undefined);
+  const detail = await (await app.request('/api/breakfasts/peace')).json();
+  assert.equal(detail.videoUrl, daily.videoUrl);
+  assert.equal((await app.request('/api/breakfasts/inconnu')).status, 404);
 
-  // GET /api/breakfasts/peace/download/pdf
-  const pdfRes = await app.request('/api/breakfasts/peace/download/pdf');
-  assert.equal(pdfRes.status, 200);
-  assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
-  assert.ok(pdfRes.headers.get('content-disposition')?.includes('attachment; filename="koinonia-breakfast-peace.pdf"'));
+  const path = new URL(daily.videoUrl).pathname;
+  const playback = await app.request(path);
+  assert.equal(playback.status, 200);
+  assert.equal(playback.headers.get('content-type'), 'video/mp4');
+  assert.match(playback.headers.get('content-disposition') ?? '', /^inline;/);
+  assert.equal(playback.headers.get('accept-ranges'), 'bytes');
+  assert.deepEqual(Buffer.from(await playback.arrayBuffer()), video);
 
-  // GET /api/breakfasts/peace/download/audio
-  const audioRes = await app.request('/api/breakfasts/peace/download/audio');
-  assert.equal(audioRes.status, 200);
-  assert.equal(audioRes.headers.get('content-type'), 'audio/mpeg');
+  const download = await app.request('/api/breakfasts/peace/download/video');
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('content-disposition') ?? '', /^attachment;/);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), video);
 
-  // GET /api/breakfasts/peace/download/video
-  const videoRes = await app.request('/api/breakfasts/peace/download/video');
-  assert.equal(videoRes.status, 200);
-  assert.equal(videoRes.headers.get('content-type'), 'video/mp4');
+  const head = await app.request(path, { method: 'HEAD', headers: { Range: 'bytes=2-5' } });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(video.length));
+  assert.equal(await head.text(), '');
 
-  // 404 for unknown breakfast
-  const unknownRes = await app.request('/api/breakfasts/inconnu');
-  assert.equal(unknownRes.status, 404);
+  for (const [range, start, end] of [['2-5', 2, 5], ['10-', 10, 15], ['-4', 12, 15]] as const) {
+    const part = await app.request(path, { headers: { Range: `bytes=${range}` } });
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get('content-range'), `bytes ${start}-${end}/16`);
+    assert.equal(part.headers.get('content-length'), String(end - start + 1));
+    assert.deepEqual(Buffer.from(await part.arrayBuffer()), video.subarray(start, end + 1));
+  }
+  const impossible = await app.request(path, { headers: { Range: 'bytes=16-20' } });
+  assert.equal(impossible.status, 416);
+  assert.equal(impossible.headers.get('content-range'), 'bytes */16');
+
+  assert.equal((await app.request('/api/breakfasts/peace/download/audio')).status, 404);
+  assert.equal((await app.request('/api/breakfasts/rest/media/video')).status, 404);
+
+  const pdf = await app.request(new URL(daily.pdfUrl).pathname);
+  assert.equal(pdf.status, 200);
+  assert.equal(pdf.headers.get('content-type'), 'application/pdf');
+  assert.match(pdf.headers.get('content-disposition') ?? '', /attachment; filename="koinonia-breakfast-peace.pdf"/);
+  assert.match(await pdf.text(), /^%PDF-1\.4/);
 });

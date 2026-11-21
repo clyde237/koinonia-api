@@ -1,3 +1,5 @@
+import { hasBreakfastMedia } from './breakfast-media.js';
+
 export type BreakfastFormat = 'video' | 'text' | 'both';
 
 export type BreakfastItem = {
@@ -104,26 +106,22 @@ Lorsque nous partageons nos joies, nos fardeaux et notre foi, l’Esprit Saint a
   },
 ];
 
-export function enrichBreakfastUrls(item: BreakfastItem, baseUrl: string = ''): BreakfastItem {
+export async function enrichBreakfastUrls(item: BreakfastItem, baseUrl: string, dataDir: string): Promise<BreakfastItem> {
+  const [hasVideo, hasAudio] = await Promise.all([
+    hasBreakfastMedia(dataDir, item.id, 'video'),
+    hasBreakfastMedia(dataDir, item.id, 'audio'),
+  ]);
+  const url = `${baseUrl}/api/breakfasts/${item.id}`;
   return {
     ...item,
-    videoUrl: `${baseUrl}/api/breakfasts/${item.id}/download/video`,
-    audioUrl: `${baseUrl}/api/breakfasts/${item.id}/download/audio`,
-    pdfUrl: `${baseUrl}/api/breakfasts/${item.id}/download/pdf`,
+    ...(hasVideo && { videoUrl: `${url}/media/video` }),
+    ...(hasAudio && { audioUrl: `${url}/media/audio` }),
+    pdfUrl: `${url}/download/pdf`,
   };
 }
 
-export function getAllBreakfasts(baseUrl: string = ''): BreakfastItem[] {
-  return BREAKFASTS.map(b => enrichBreakfastUrls(b, baseUrl));
-}
-
-export function getTodayBreakfast(baseUrl: string = ''): BreakfastItem {
-  return enrichBreakfastUrls(BREAKFASTS[0], baseUrl);
-}
-
-export function getBreakfastById(id: string, baseUrl: string = ''): BreakfastItem | undefined {
-  const found = BREAKFASTS.find(b => b.id.toLowerCase() === id.toLowerCase());
-  return found ? enrichBreakfastUrls(found, baseUrl) : undefined;
+export function getBreakfastById(id: string): BreakfastItem | undefined {
+  return BREAKFASTS.find(item => item.id.toLowerCase() === id.toLowerCase());
 }
 
 /**
@@ -246,45 +244,4 @@ ET`;
   const trailer = `trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${offset}\n%%EOF\n`;
 
   return Buffer.from(header + obj1 + obj2 + obj3 + obj4 + obj5 + obj6 + obj7 + xref + trailer, 'utf8');
-}
-
-/**
- * Génère un en-tête MP3 ID3v2 minimal valide pour téléchargement audio.
- */
-export function generateSampleAudioBuffer(item: BreakfastItem): Buffer {
-  const title = Buffer.from(`Breakfast: ${item.title}`, 'utf8');
-  const header = Buffer.from([
-    0x49, 0x44, 0x33, // "ID3"
-    0x03, 0x00,       // Version 2.3
-    0x00,             // Flags
-    0x00, 0x00, 0x02, 0x00 // Size
-  ]);
-  const silencePayload = Buffer.alloc(4096, 0);
-  return Buffer.concat([header, title, silencePayload]);
-}
-
-/**
- * Génère un conteneur MP4 minimal valide (ftyp box + moov box) pour téléchargement vidéo.
- */
-export function generateSampleVideoBuffer(item: BreakfastItem): Buffer {
-  // ftyp box (24 bytes)
-  const ftyp = Buffer.from([
-    0x00, 0x00, 0x00, 0x18, // box size = 24
-    0x66, 0x74, 0x79, 0x70, // "ftyp"
-    0x69, 0x73, 0x6f, 0x6d, // "isom"
-    0x00, 0x00, 0x02, 0x00, // minor version
-    0x69, 0x73, 0x6f, 0x6d, // "isom"
-    0x6d, 0x70, 0x34, 0x31  // "mp41"
-  ]);
-
-  // moov box (header)
-  const moov = Buffer.from([
-    0x00, 0x00, 0x00, 0x10, // box size = 16
-    0x6d, 0x6f, 0x6f, 0x76, // "moov"
-    0x00, 0x00, 0x00, 0x08, // child box size = 8
-    0x6d, 0x76, 0x68, 0x64  // "mvhd"
-  ]);
-
-  const payload = Buffer.alloc(4096, 0);
-  return Buffer.concat([ftyp, moov, payload]);
 }

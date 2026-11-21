@@ -10,14 +10,8 @@ import type { Config } from './config.js';
 import type { createIdentityVerifier } from './identity.js';
 import { getProfile, profileSchema, saveProfile } from './profile.js';
 import { getBibleBooks, getBibleChapter, searchBible, getDailyVerse } from './bible.js';
-import {
-  getAllBreakfasts,
-  getTodayBreakfast,
-  getBreakfastById,
-  generateBreakfastPdfBuffer,
-  generateSampleAudioBuffer,
-  generateSampleVideoBuffer,
-} from './breakfasts.js';
+import { BREAKFASTS, enrichBreakfastUrls, getBreakfastById, generateBreakfastPdfBuffer } from './breakfasts.js';
+import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
 
 type Context = { Variables: { userId: string } };
 type Services = { config: Config; pool: Database; verifyIdentity: ReturnType<typeof createIdentityVerifier> };
@@ -27,7 +21,9 @@ export function createApp({ config, pool, verifyIdentity }: Services) {
   app.use('*', secureHeaders());
   app.use('/api/*', cors({
     origin: origin => config.origins.includes(origin) ? origin : '', credentials: true,
-    allowHeaders: ['Content-Type', 'X-Koinonia-Client', 'Authorization'], allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'X-Koinonia-Client', 'Authorization', 'Range'],
+    allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    exposeHeaders: ['Accept-Ranges', 'Content-Range', 'Content-Disposition'],
   }));
   app.use('/api/*', bodyLimit({ maxSize: 3 * 1024 * 1024, onError: c => c.json({ error: 'Le fichier est trop volumineux.' }, 413) }));
   app.get('/health', c => c.json({ status: 'ok' }));
@@ -61,49 +57,42 @@ export function createApp({ config, pool, verifyIdentity }: Services) {
   });
 
   // Routes publiques Méditations & Breakfasts
-  app.get('/api/breakfasts', c => {
-    return c.json(getAllBreakfasts(config.API_URL));
-  });
+  const withBreakfastUrls = (item: (typeof BREAKFASTS)[number]) =>
+    enrichBreakfastUrls(item, config.API_URL, config.DATA_DIR);
 
-  app.get('/api/breakfasts/today', c => {
-    return c.json(getTodayBreakfast(config.API_URL));
-  });
-
-  app.get('/api/breakfasts/:id', c => {
-    const id = c.req.param('id');
-    const item = getBreakfastById(id, config.API_URL);
+  app.get('/api/breakfasts', async c => c.json(await Promise.all(BREAKFASTS.map(withBreakfastUrls))));
+  app.get('/api/breakfasts/today', async c => c.json(await withBreakfastUrls(BREAKFASTS[0])));
+  app.get('/api/breakfasts/:id', async c => {
+    const item = getBreakfastById(c.req.param('id'));
     if (!item) return c.json({ error: 'Breakfast introuvable.' }, 404);
-    return c.json(item);
+    return c.json(await withBreakfastUrls(item));
   });
 
-  app.get('/api/breakfasts/:id/download/:type', c => {
-    const id = c.req.param('id');
+  app.on(['GET', 'HEAD'], '/api/breakfasts/:id/media/:type', async c => {
+    const item = getBreakfastById(c.req.param('id'));
     const type = c.req.param('type');
-    const item = getBreakfastById(id, config.API_URL);
+    if (!item || !isBreakfastMediaType(type)) return c.json({ error: 'Média introuvable.' }, 404);
+    return await serveBreakfastMedia(c.req.raw, config.DATA_DIR, item.id, type, false)
+      ?? c.json({ error: 'Média indisponible pour ce Breakfast.' }, 404);
+  });
+
+  app.on(['GET', 'HEAD'], '/api/breakfasts/:id/download/:type', async c => {
+    const item = getBreakfastById(c.req.param('id'));
+    const type = c.req.param('type');
     if (!item) return c.json({ error: 'Breakfast introuvable.' }, 404);
 
     if (type === 'pdf') {
       const pdf = generateBreakfastPdfBuffer(item);
       c.header('Content-Type', 'application/pdf');
       c.header('Content-Disposition', `attachment; filename="koinonia-breakfast-${item.id}.pdf"`);
-      return c.body(new Uint8Array(pdf));
+      c.header('Content-Length', String(pdf.length));
+      return c.req.method === 'HEAD' ? c.body(null) : c.body(new Uint8Array(pdf));
     }
-
-    if (type === 'audio') {
-      const audio = generateSampleAudioBuffer(item);
-      c.header('Content-Type', 'audio/mpeg');
-      c.header('Content-Disposition', `attachment; filename="koinonia-breakfast-${item.id}.mp3"`);
-      return c.body(new Uint8Array(audio));
+    if (!isBreakfastMediaType(type)) {
+      return c.json({ error: 'Type de média non supporté. Valeurs acceptées : pdf, audio, video.' }, 400);
     }
-
-    if (type === 'video') {
-      const video = generateSampleVideoBuffer(item);
-      c.header('Content-Type', 'video/mp4');
-      c.header('Content-Disposition', `attachment; filename="koinonia-breakfast-${item.id}.mp4"`);
-      return c.body(new Uint8Array(video));
-    }
-
-    return c.json({ error: 'Type de média non supporté. Valeurs acceptées : pdf, audio, video.' }, 400);
+    return await serveBreakfastMedia(c.req.raw, config.DATA_DIR, item.id, type, true)
+      ?? c.json({ error: 'Média indisponible pour ce Breakfast.' }, 404);
   });
 
   app.use('/api/me/*', async (c, next) => {
