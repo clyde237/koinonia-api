@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
+import { SEED_BREAKFAST_VIDEOS } from '../src/seed-breakfasts.js';
 import { generateBreakfastPdfBuffer, getBreakfastById } from '../src/breakfasts.js';
 
 test('Breakfasts API generates a PDF from the meditation', () => {
@@ -89,4 +90,44 @@ test('Breakfasts API exposes available media and serves the same bytes for playb
   assert.equal(pdf.headers.get('content-type'), 'application/pdf');
   assert.match(pdf.headers.get('content-disposition') ?? '', /attachment; filename="koinonia-breakfast-peace.pdf"/);
   assert.match(await pdf.text(), /^%PDF-1\.4/);
+});
+
+test('imported video meditations lead the catalogue and the first available video is featured', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'koinonia-seed-breakfasts-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const app = createApp({
+    config: {
+      API_URL: 'http://localhost:3000',
+      DATA_DIR: root,
+      origins: [],
+    } as Parameters<typeof createApp>[0]['config'],
+    pool: {} as Parameters<typeof createApp>[0]['pool'],
+    verifyIdentity: async () => 'user_123',
+  });
+
+  const [first, second] = SEED_BREAKFAST_VIDEOS;
+  const seedMp4 = (id: string) => join(root, 'breakfasts', id, 'video.mp4');
+  const publish = async (id: string) => {
+    await mkdir(join(root, 'breakfasts', id), { recursive: true });
+    await writeFile(seedMp4(id), 'video fixture');
+  };
+  await publish(second.id);
+
+  const fallback = await (await app.request('/api/breakfasts/today')).json();
+  assert.equal(fallback.id, second.id);
+  assert.equal((await app.request(`/api/breakfasts/${first.id}`)).status, 404);
+  await Promise.all(SEED_BREAKFAST_VIDEOS.map(video => publish(video.id)));
+
+  const today = await (await app.request('/api/breakfasts/today')).json();
+  assert.equal(today.id, first.id);
+  assert.equal(today.title, first.title);
+  assert.equal(today.format, 'video');
+  assert.equal(today.duration, '9:42');
+  assert.equal(today.pdfUrl, undefined);
+  assert.equal((await app.request(`/api/breakfasts/${first.id}/download/pdf`)).status, 404);
+
+  const catalogue = await (await app.request('/api/breakfasts')).json();
+  assert.deepEqual(catalogue.filter((item: { format: string }) => item.format === 'video')
+    .map((item: { id: string }) => item.id), SEED_BREAKFAST_VIDEOS.map(video => video.id));
+  assert.ok(catalogue.find((item: { id: string; pdfUrl?: string }) => item.id === 'peace')?.pdfUrl);
 });

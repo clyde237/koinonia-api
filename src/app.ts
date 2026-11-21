@@ -10,7 +10,7 @@ import type { Config } from './config.js';
 import type { createIdentityVerifier } from './identity.js';
 import { getProfile, profileSchema, saveProfile } from './profile.js';
 import { getBibleBooks, getBibleChapter, searchBible, getDailyVerse } from './bible.js';
-import { BREAKFASTS, enrichBreakfastUrls, getBreakfastById, generateBreakfastPdfBuffer } from './breakfasts.js';
+import { enrichBreakfastUrls, featuredBreakfast, getBreakfastById, generateBreakfastPdfBuffer, listBreakfasts } from './breakfasts.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
 
 type Context = { Variables: { userId: string } };
@@ -57,15 +57,16 @@ export function createApp({ config, pool, verifyIdentity }: Services) {
   });
 
   // Routes publiques Méditations & Breakfasts
-  const withBreakfastUrls = (item: (typeof BREAKFASTS)[number]) =>
-    enrichBreakfastUrls(item, config.API_URL, config.DATA_DIR);
-
-  app.get('/api/breakfasts', async c => c.json(await Promise.all(BREAKFASTS.map(withBreakfastUrls))));
-  app.get('/api/breakfasts/today', async c => c.json(await withBreakfastUrls(BREAKFASTS[0])));
+  app.get('/api/breakfasts', async c => c.json(await listBreakfasts(config.API_URL, config.DATA_DIR)));
+  app.get('/api/breakfasts/today', async c => c.json(await featuredBreakfast(config.API_URL, config.DATA_DIR)));
   app.get('/api/breakfasts/:id', async c => {
     const item = getBreakfastById(c.req.param('id'));
     if (!item) return c.json({ error: 'Breakfast introuvable.' }, 404);
-    return c.json(await withBreakfastUrls(item));
+    const breakfast = await enrichBreakfastUrls(item, config.API_URL, config.DATA_DIR);
+    if (breakfast.format === 'video' && !breakfast.videoUrl) {
+      return c.json({ error: 'Vidéo indisponible pour ce Breakfast.' }, 404);
+    }
+    return c.json(breakfast);
   });
 
   app.on(['GET', 'HEAD'], '/api/breakfasts/:id/media/:type', async c => {
@@ -82,6 +83,7 @@ export function createApp({ config, pool, verifyIdentity }: Services) {
     if (!item) return c.json({ error: 'Breakfast introuvable.' }, 404);
 
     if (type === 'pdf') {
+      if (item.format === 'video') return c.json({ error: 'PDF indisponible pour ce Breakfast.' }, 404);
       const pdf = generateBreakfastPdfBuffer(item);
       c.header('Content-Type', 'application/pdf');
       c.header('Content-Disposition', `attachment; filename="koinonia-breakfast-${item.id}.pdf"`);

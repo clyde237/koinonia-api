@@ -12,6 +12,7 @@
     "build": "npm run db:bible && tsc",
     "typecheck": "tsc --noEmit",
     "db:check": "node --import tsx src/db-check.ts",
+    "media:breakfasts": "node --import tsx scripts/import-breakfast-videos.ts",
     "db:bible": "node --import tsx scripts/build-bible-db.ts",
     "db:migrate": "node --import tsx src/migrate.ts",
     "cron:daily-verse": "node --import tsx scripts/cron-daily-verse.ts",

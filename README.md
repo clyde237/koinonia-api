@@ -99,3 +99,13 @@ au début du fichier (option `faststart` dans FFmpeg).
 Le catalogue publie les liens des médias déposés. La lecture et le
 téléchargement utilisent le même fichier et acceptent les plages d’octets.
 Le PDF est généré à partir du texte de chaque Breakfast.
+
+Pour publier les quatre vidéos provisoires, installez FFmpeg et lancez
+`npm run media:breakfasts -- /chemin/vers/videos` depuis le dépôt API.
+Sans chemin explicite, la commande lit `../videos`. Elle reprend les
+pistes d’origine et place l’index MP4 en début de fichier. Les vidéos
+sont stockées dans `DATA_DIR`, à importer sur le serveur qui héberge l’API.
+
+Le premier Breakfast vidéo importé dans l’ordre du catalogue est affiché
+à la une. Quand aucun des quatre fichiers n’est présent, la méditation
+écrite habituelle reste à la une.

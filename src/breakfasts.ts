@@ -1,4 +1,5 @@
 import { hasBreakfastMedia } from './breakfast-media.js';
+import { SEED_BREAKFAST_VIDEOS } from './seed-breakfasts.js';
 
 export type BreakfastFormat = 'video' | 'text' | 'both';
 
@@ -23,7 +24,7 @@ export type BreakfastItem = {
   pdfUrl?: string;
 };
 
-export const BREAKFASTS: BreakfastItem[] = [
+const WRITTEN_BREAKFASTS: BreakfastItem[] = [
   {
     id: 'peace',
     title: 'La paix au milieu du bruit',
@@ -106,6 +107,39 @@ Lorsque nous partageons nos joies, nos fardeaux et notre foi, l’Esprit Saint a
   },
 ];
 
+const SEED_VIDEO_BREAKFASTS: BreakfastItem[] = SEED_BREAKFAST_VIDEOS.map(video => ({
+  id: video.id,
+  title: video.title,
+  duration: `${Math.floor(video.durationSeconds / 60)}:${String(video.durationSeconds % 60).padStart(2, '0')}`,
+  videoDurationSeconds: video.durationSeconds,
+  format: 'video',
+  date: '',
+  formattedDate: '',
+  readTime: '',
+  scriptureRef: '',
+  scriptureText: '',
+  author: '',
+  tags: [],
+  summary: '',
+  text: '',
+  prayer: '',
+}));
+
+export async function listBreakfasts(baseUrl: string, dataDir: string): Promise<BreakfastItem[]> {
+  const items = await Promise.all(
+    [...SEED_VIDEO_BREAKFASTS, ...WRITTEN_BREAKFASTS].map(item => enrichBreakfastUrls(item, baseUrl, dataDir)),
+  );
+  return items.filter(item => item.format !== 'video' || item.videoUrl);
+}
+
+export async function featuredBreakfast(baseUrl: string, dataDir: string): Promise<BreakfastItem> {
+  for (const item of SEED_VIDEO_BREAKFASTS) {
+    const featured = await enrichBreakfastUrls(item, baseUrl, dataDir);
+    if (featured.videoUrl) return featured;
+  }
+  return enrichBreakfastUrls(WRITTEN_BREAKFASTS[0], baseUrl, dataDir);
+}
+
 export async function enrichBreakfastUrls(item: BreakfastItem, baseUrl: string, dataDir: string): Promise<BreakfastItem> {
   const [hasVideo, hasAudio] = await Promise.all([
     hasBreakfastMedia(dataDir, item.id, 'video'),
@@ -116,12 +150,13 @@ export async function enrichBreakfastUrls(item: BreakfastItem, baseUrl: string, 
     ...item,
     ...(hasVideo && { videoUrl: `${url}/media/video` }),
     ...(hasAudio && { audioUrl: `${url}/media/audio` }),
-    pdfUrl: `${url}/download/pdf`,
+    ...(item.format !== 'video' && { pdfUrl: `${url}/download/pdf` }),
   };
 }
 
 export function getBreakfastById(id: string): BreakfastItem | undefined {
-  return BREAKFASTS.find(item => item.id.toLowerCase() === id.toLowerCase());
+  const key = id.toLowerCase();
+  return SEED_VIDEO_BREAKFASTS.find(item => item.id === key) ?? WRITTEN_BREAKFASTS.find(item => item.id === key);
 }
 
 /**
