@@ -5,7 +5,7 @@ import { createDatabase } from './db.js';
 const config = readConfig();
 const pool = createDatabase(config, true);
 try {
-  for (const name of ['001_profiles', '002_admins', '003_admin_auth', '004_breakfasts']) {
+  for (const name of ['001_profiles', '002_admins', '003_admin_auth', '004_breakfasts', '008_breakfast_notifications']) {
     const sql = await readFile(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8');
     await pool.transaction([
       { text: 'SELECT pg_advisory_xact_lock(827364112)' },

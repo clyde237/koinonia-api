@@ -7,8 +7,12 @@ import {
   deleteBreakfast,
   dbRowToAdminRecord,
   insertBreakfast,
+  isValidCalendarDate,
   listAdminBreakfasts,
+  promoteDueScheduledBreakfasts,
   queryDbBreakfastById,
+  scheduledPublishMs,
+  toIsoDate,
   updateBreakfast,
   type BreakfastStatus,
   type DbBreakfastRow,
@@ -17,6 +21,7 @@ import {
 import { createR2Storage, R2_FREE_QUOTA_BYTES, type R2Storage } from './r2.js';
 import { importLibraryFile, InvalidMediaError, resolveMediaReferences, type MediaReferences } from './media-library.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
+import { notifyBreakfastScheduleChanged } from './cron.js';
 
 type Context = { Variables: { admin: Admin } };
 
@@ -24,6 +29,11 @@ const formatValues = ['video', 'text', 'both'] as const;
 const statusValues = ['published', 'scheduled', 'draft', 'archived'] as const;
 
 const mediaReference = z.string().min(1).max(1024).nullable().optional();
+const publishedOnSchema = z
+  .string()
+  .refine(isValidCalendarDate, 'La date de publication est invalide.')
+  .nullable()
+  .optional();
 const createSchema = z.object({
   id: z.string().trim().min(2).max(80).optional(),
   title: z.string().trim().min(3, 'Le titre doit contenir au moins 3 caractères.').max(160),
@@ -36,8 +46,8 @@ const createSchema = z.object({
   tags: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
   format: z.enum(formatValues).default('both'),
   status: z.enum(statusValues).default('draft'),
-  publishedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
-  publishTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+  publishedOn: publishedOnSchema,
+  publishTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'L’heure de publication est invalide.').optional(),
   media: z.object({ video: mediaReference, cover: mediaReference, pdf: mediaReference }).strict().optional(),
   durationSeconds: z.coerce.number().int().min(0).max(18000).optional(),
 });
@@ -64,9 +74,11 @@ function validateStatusAndPermissions(
     if (!publishedOn) {
       return { status: 400, message: 'Choisissez une date de publication pour programmer ce Breakfast.' };
     }
-    const time = publishTime ?? '06:00';
-    const ms = Date.parse(`${publishedOn}T${time}:00+01:00`);
-    if (!Number.isFinite(ms) || ms <= Date.now()) {
+    const ms = scheduledPublishMs(publishedOn, publishTime ?? '06:00');
+    if (ms === undefined) {
+      return { status: 400, message: 'La date ou l’heure de publication est invalide.' };
+    }
+    if (ms <= Date.now()) {
       return { status: 400, message: 'La date et l’heure de programmation doivent être dans le futur.' };
     }
   }
@@ -199,6 +211,7 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
       const issue = publicationError(input, patch);
       if (issue) return c.json({ error: issue }, 400);
       const row = await insertBreakfast(pool, input, admin.user_id, patch);
+      notifyBreakfastScheduleChanged();
       return c.json({ item: await record(row), compression }, 201);
     } catch (error) {
       if (error instanceof InvalidMediaError) return c.json({ error: error.message }, 400);
@@ -208,6 +221,7 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
 
   const handleUpdate = async (c: HonoContext<Context>) => {
     const admin = c.get('admin');
+    await promoteDueScheduledBreakfasts(pool);
     const current = await getRow(c.req.param('id')!);
     if (!current) return c.json({ error: 'Breakfast introuvable.' }, 404);
     if (!canEdit(admin, current)) return c.json({ error: 'Permission insuffisante.' }, 403);
@@ -215,8 +229,11 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
     const parsed = updateSchema.safeParse(c.req.path.endsWith('/media') ? {} : payload);
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message }, 400);
     const input = parsed.data;
-    if (input.status) {
-      const permission = validateStatusAndPermissions(admin, input.status, input.publishedOn, input.publishTime);
+    const targetStatus = input.status ?? current.status;
+    const targetPublishedOn = input.publishedOn !== undefined ? input.publishedOn : toIsoDate(current.published_on) ?? null;
+    const targetPublishTime = input.publishTime ?? current.publish_time;
+    if (input.status !== undefined || input.publishedOn !== undefined || input.publishTime !== undefined || targetStatus === 'scheduled') {
+      const permission = validateStatusAndPermissions(admin, targetStatus, targetPublishedOn, targetPublishTime);
       if (permission) return c.json({ error: permission.message }, permission.status as 400 | 403);
     }
     try {
@@ -225,6 +242,7 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
       if (issue) return c.json({ error: issue }, 400);
       const row = await updateBreakfast(pool, current, input, admin.user_id, patch);
       if (!row) return c.json({ error: 'Le Breakfast a changé. Rechargez la page avant de réessayer.' }, 409);
+      notifyBreakfastScheduleChanged();
       return c.json({ item: await record(row), compression });
     } catch (error) {
       if (error instanceof InvalidMediaError) return c.json({ error: error.message }, 400);
@@ -240,9 +258,12 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
     const row = await getRow(c.req.param('id'));
     if (!row) return c.json({ error: 'Breakfast introuvable.' }, 404);
     if (!canEdit(c.get('admin'), row)) return c.json({ error: 'Permission insuffisante.' }, 403);
-    return await deleteBreakfast(pool, row)
-      ? c.json({ deleted: true, id: row.id })
-      : c.json({ error: 'Le Breakfast a changé. Rechargez la page avant de réessayer.' }, 409);
+    const deleted = await deleteBreakfast(pool, row);
+    if (deleted) {
+      notifyBreakfastScheduleChanged();
+      return c.json({ deleted: true, id: row.id });
+    }
+    return c.json({ error: 'Le Breakfast a changé. Rechargez la page avant de réessayer.' }, 409);
   });
 
   return router;

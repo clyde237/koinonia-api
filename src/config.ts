@@ -10,6 +10,7 @@ const schema = z.object({
   API_URL: z.url(), NEON_AUTH_URL: z.url(), NEON_AUTH_JWKS_URL: z.url(),
   DATABASE_URL: z.string().startsWith('postgresql://'), DIRECT_DATABASE_URL: z.string().startsWith('postgresql://'),
   ADMIN_AUTH_SECRET: z.preprocess(emptyToUndefined, z.string().min(32).optional()),
+  EXPO_PUSH_ACCESS_TOKEN: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
   TRUSTED_ORIGINS: z.string().default('http://localhost:8081,http://localhost:5173'),
   DATA_DIR: z.string().default('.data'),
   R2_ACCOUNT_ID: z.preprocess(emptyToUndefined, z.string().min(1).optional()),

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Database } from './db.js';
+import { wakeBreakfastNotifications } from './breakfast-notifications.js';
 import type { R2Storage } from './r2.js';
 import type { BreakfastFormat, BreakfastItem } from './breakfasts.js';
 
@@ -73,7 +74,32 @@ export function hasQueryPool(pool: unknown): pool is Database {
   return Boolean(pool && typeof (pool as Database).query === 'function');
 }
 
-function toIsoDate(value: string | Date | null | undefined): string | undefined {
+export function doualaTodayIso(now = new Date()): string {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: DOUALA_TZ }).format(now);
+}
+
+export function isValidCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+export function scheduledPublishMs(
+  publishedOn: string | null | undefined,
+  publishTime: string | null | undefined,
+): number | undefined {
+  if (!publishedOn || !isValidCalendarDate(publishedOn)) return undefined;
+  const time = publishTime && /^([01]\d|2[0-3]):[0-5]\d$/.test(publishTime) ? publishTime : '06:00';
+  const targetMs = Date.parse(`${publishedOn}T${time}:00+01:00`);
+  return Number.isFinite(targetMs) ? targetMs : undefined;
+}
+
+export function toIsoDate(value: string | Date | null | undefined): string | undefined {
   if (!value) return undefined;
   if (value instanceof Date) {
     return new Intl.DateTimeFormat('sv-SE', { timeZone: DOUALA_TZ }).format(value);
@@ -108,10 +134,8 @@ export function slugifyBreakfastTitle(title: string): string {
 }
 
 export function isScheduledDue(publishedOn: string | undefined, publishTime: string): boolean {
-  if (!publishedOn) return false;
-  const time = /^\d{2}:\d{2}$/.test(publishTime) ? publishTime : '06:00';
-  const targetMs = Date.parse(`${publishedOn}T${time}:00+01:00`);
-  return Number.isFinite(targetMs) && targetMs <= Date.now();
+  const targetMs = scheduledPublishMs(publishedOn, publishTime);
+  return targetMs !== undefined && targetMs <= Date.now();
 }
 
 export function isRowVisibleToMobile(row: DbBreakfastRow): boolean {
@@ -190,20 +214,54 @@ export function dbRowToAdminRecord(row: DbBreakfastRow, baseUrl: string, r2: R2S
 
 const COLUMNS = `
   id, title, summary, body, prayer, author, scripture_ref, scripture_text, tags,
-  format, status, published_on, publish_time, duration_seconds,
+  format, status, published_on::text AS published_on, publish_time, duration_seconds,
   video_key, audio_key, pdf_key, thumbnail_key, cover_key,
   video_size_bytes, video_original_bytes, created_by, updated_by, created_at, updated_at, updated_at::text AS revision
 `;
+
+export async function promoteDueScheduledBreakfasts(pool: unknown): Promise<DbBreakfastRow[]> {
+  if (!hasQueryPool(pool)) return [];
+  try {
+    const res = await pool.query(
+      `UPDATE koinonia_breakfasts
+       SET status = 'published', updated_at = now()
+       WHERE status = 'scheduled'
+         AND published_on IS NOT NULL
+         AND (
+           published_on + CASE
+             WHEN publish_time ~ '^([01]\\d|2[0-3]):[0-5]\\d$' THEN publish_time::time
+             ELSE TIME '06:00'
+           END
+         ) AT TIME ZONE 'Africa/Douala' <= now()
+       RETURNING ${COLUMNS}`,
+      [],
+    );
+    const promoted = (res.rows ?? []) as DbBreakfastRow[];
+    if (promoted.length) wakeBreakfastNotifications();
+    return promoted;
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === '42P01') return [];
+    throw error;
+  }
+}
 
 export async function queryAllDbBreakfastRows(pool: unknown): Promise<DbBreakfastRow[]> {
   if (!hasQueryPool(pool)) return [];
   try {
     const res = await pool.query(
-      `SELECT ${COLUMNS} FROM koinonia_breakfasts ORDER BY published_on DESC NULLS LAST, created_at DESC`,
+      `SELECT ${COLUMNS} FROM koinonia_breakfasts ORDER BY published_on DESC NULLS LAST, publish_time DESC, created_at DESC`,
       [],
       { retryRead: true },
     );
-    return (res.rows ?? []) as DbBreakfastRow[];
+    const rows = (res.rows ?? []) as DbBreakfastRow[];
+    if (!rows.some(row => row.status === 'scheduled' && isScheduledDue(toIsoDate(row.published_on), row.publish_time))) {
+      return rows;
+    }
+    const promoted = await promoteDueScheduledBreakfasts(pool);
+    if (!promoted.length) return rows;
+    const byId = new Map(promoted.map(row => [row.id, row]));
+    return rows.map(row => byId.get(row.id) ?? row);
   } catch (error) {
     const code = (error as { code?: string })?.code;
     // Table non encore migrée dans un environnement vierge : ne pas bloquer le catalogue seed.
@@ -220,7 +278,37 @@ export async function queryDbBreakfastById(pool: unknown, id: string): Promise<D
       [id.toLowerCase()],
       { retryRead: true },
     );
-    return res.rows?.[0] as DbBreakfastRow | undefined;
+    const row = res.rows?.[0] as DbBreakfastRow | undefined;
+    if (row && row.status === 'scheduled' && isScheduledDue(toIsoDate(row.published_on), row.publish_time)) {
+      const promoted = await promoteDueScheduledBreakfasts(pool);
+      return promoted.find(item => item.id === row.id) ?? row;
+    }
+    return row;
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === '42P01') return undefined;
+    throw error;
+  }
+}
+
+export async function findNextScheduledPublishAt(pool: unknown): Promise<string | undefined> {
+  if (!hasQueryPool(pool)) return undefined;
+  try {
+    const res = await pool.query(
+      `SELECT ${COLUMNS} FROM koinonia_breakfasts WHERE status = 'scheduled' AND published_on IS NOT NULL`,
+      [],
+      { retryRead: true },
+    );
+    const now = Date.now();
+    let earliest: number | undefined;
+    for (const row of (res.rows ?? []) as DbBreakfastRow[]) {
+      if (row.status !== 'scheduled') continue;
+      const ms = scheduledPublishMs(toIsoDate(row.published_on), row.publish_time);
+      if (ms !== undefined && ms > now && (earliest === undefined || ms < earliest)) {
+        earliest = ms;
+      }
+    }
+    return earliest !== undefined ? new Date(earliest).toISOString() : undefined;
   } catch (error) {
     const code = (error as { code?: string })?.code;
     if (code === '42P01') return undefined;
@@ -235,7 +323,7 @@ export async function listPublishedBreakfasts(pool: Database, baseUrl: string): 
 
 export async function findFeaturedMobileBreakfast(pool: Database, baseUrl: string): Promise<BreakfastItem | undefined> {
   const items = await listPublishedBreakfasts(pool, baseUrl);
-  const today = new Intl.DateTimeFormat('sv-SE', { timeZone: DOUALA_TZ }).format(new Date());
+  const today = doualaTodayIso();
   const todaysItems = items.filter(item => item.publishedOn === today);
   return todaysItems.find(item => item.videoUrl) ?? todaysItems[0] ?? items.find(item => item.videoUrl) ?? items[0];
 }
@@ -266,6 +354,7 @@ export async function insertBreakfast(
   media: MediaKeysPatch = {},
 ): Promise<DbBreakfastRow> {
   const id = await allocateBreakfastId(pool, input.title, input.id);
+  const publishedOn = input.publishedOn || (input.status === 'published' ? doualaTodayIso() : null);
   const res = await pool.query(
     `INSERT INTO koinonia_breakfasts (
       id, title, summary, body, prayer, author, scripture_ref, scripture_text, tags,
@@ -286,7 +375,7 @@ export async function insertBreakfast(
       input.tags ?? [],
       input.format,
       input.status,
-      input.publishedOn || null,
+      publishedOn,
       input.publishTime ?? '06:00',
       Math.max(0, Math.round(media.durationSeconds ?? input.durationSeconds ?? 0)),
       adminUserId,
@@ -304,6 +393,10 @@ export async function updateBreakfast(
   adminUserId: string,
   media: MediaKeysPatch = {},
 ): Promise<DbBreakfastRow | undefined> {
+  const nextStatus = input.status !== undefined ? input.status : current.status;
+  const nextPublishedOn = input.publishedOn !== undefined
+    ? (input.publishedOn || (nextStatus === 'published' ? doualaTodayIso() : null))
+    : (current.published_on ?? (nextStatus === 'published' ? doualaTodayIso() : null));
   const res = await pool.query(
     `UPDATE koinonia_breakfasts SET
       title = $2,
@@ -336,8 +429,8 @@ export async function updateBreakfast(
       input.scriptureText !== undefined ? input.scriptureText.trim() : current.scripture_text,
       input.tags !== undefined ? input.tags : current.tags,
       input.format !== undefined ? input.format : current.format,
-      input.status !== undefined ? input.status : current.status,
-      input.publishedOn !== undefined ? (input.publishedOn || null) : current.published_on,
+      nextStatus,
+      nextPublishedOn,
       input.publishTime !== undefined ? input.publishTime : current.publish_time,
       media.durationSeconds ?? input.durationSeconds ?? current.duration_seconds,
       adminUserId,

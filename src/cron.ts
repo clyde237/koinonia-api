@@ -1,4 +1,7 @@
 import { getDailyVerse, type DailyVerseRecord } from './bible.js';
+import type { Database } from './db.js';
+import { findNextScheduledPublishAt, promoteDueScheduledBreakfasts } from './breakfasts-repository.js';
+import { wakeBreakfastNotifications } from './breakfast-notifications.js';
 
 export interface CronDailyVerseOptions {
   date?: string;
@@ -83,6 +86,76 @@ export function startDailyVerseScheduler(): { stop: () => void } {
     stop: () => {
       active = false;
       if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+// Plafond inférieur au max 32 bits (~24,8 jours) de setTimeout pour supporter les programmations à 1 mois+.
+const MAX_TIMER_MS = 6 * 60 * 60 * 1000;
+const scheduleListeners = new Set<() => void>();
+
+export function notifyBreakfastScheduleChanged(): void {
+  for (const listener of scheduleListeners) listener();
+  wakeBreakfastNotifications();
+}
+
+/**
+ * Publie automatiquement les Breakfasts programmés dès que la date et l'heure
+ * (fuseau Africa/Douala, UTC+1) sont atteintes, même pour des échéances à 1 mois ou plus.
+ */
+export function startBreakfastPublishScheduler(pool: Database): { stop: () => void; refresh: () => void } {
+  let timer: NodeJS.Timeout | null = null;
+  let active = true;
+  let running = false;
+  let dirty = false;
+
+  const arm = async () => {
+    if (!active || running) {
+      if (running) dirty = true;
+      return;
+    }
+    running = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    try {
+      const promoted = await promoteDueScheduledBreakfasts(pool);
+      for (const row of promoted) {
+        console.log(`[CRON-BREAKFAST] Publication automatique : ${row.id} (${row.title})`);
+      }
+      const nextIso = await findNextScheduledPublishAt(pool);
+      if (active) {
+        const delay = nextIso
+          ? Math.min(Math.max(Date.parse(nextIso) - Date.now() + 250, 1000), MAX_TIMER_MS)
+          : MAX_TIMER_MS;
+        timer = setTimeout(() => { void arm(); }, delay);
+      }
+    } catch (err) {
+      console.error('[CRON-BREAKFAST] Erreur lors de la publication programmée :', err);
+      if (active) timer = setTimeout(() => { void arm(); }, 60_000);
+    } finally {
+      running = false;
+      if (dirty && active) {
+        dirty = false;
+        void arm();
+      }
+    }
+  };
+
+  const refresh = () => { void arm(); };
+  scheduleListeners.add(refresh);
+  void arm();
+
+  return {
+    refresh,
+    stop: () => {
+      active = false;
+      scheduleListeners.delete(refresh);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
     },
   };
 }
