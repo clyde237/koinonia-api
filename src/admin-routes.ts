@@ -5,6 +5,8 @@ import type { Database } from './db.js';
 import type { AdminAuth } from './admin-auth.js';
 import { type Admin, adminInput, adminPermissions, findAdmin, newPasswordInput, publicAdmin, temporaryPassword } from './admin.js';
 import { adminBreakfastRoutes } from './breakfast-routes.js';
+import { adminCommunitiesRoutes, adminMembershipsRoutes, adminMembersRoutes } from './admin-community-routes.js';
+import { adminEventsRoutes } from './admin-events-routes.js';
 import { createR2Storage, type R2Storage } from './r2.js';
 import { adminMediaRoutes } from './media-routes.js';
 
@@ -83,6 +85,16 @@ export function adminRoutes({ config, pool, auth, r2 }: Services) {
     const parsed = adminInput.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Vérifiez le nom, l’adresse e-mail et le rôle.' }, 400);
     const { email, name, role } = parsed.data;
+    const communityIds = [...new Set(parsed.data.communityIds ?? [])];
+    if (communityIds.length) {
+      const communities = await pool.query(
+        'SELECT id FROM koinonia_communities WHERE id = ANY($1::text[])',
+        [communityIds], { retryRead: true },
+      );
+      if (communities.rows.length !== communityIds.length) {
+        return c.json({ error: 'Une communauté sélectionnée est introuvable.' }, 400);
+      }
+    }
     const password = temporaryPassword();
     let created;
     try {
@@ -93,9 +105,28 @@ export function adminRoutes({ config, pool, auth, r2 }: Services) {
       }
       throw error;
     }
-    return c.json({ id: created.user.id, email, name, role, temporaryPassword: password, mustChangePassword: true }, 201);
+    let communityAssignmentPending = false;
+    if (communityIds.length) {
+      try {
+        await pool.query(
+          `INSERT INTO koinonia_community_admins (community_id, admin_user_id, assigned_by)
+           SELECT id, $2, $3 FROM unnest($1::text[]) AS ids(id)`,
+          [communityIds, created.user.id, c.get('admin').user_id],
+        );
+      } catch {
+        // Le compte existe. Restituer son mot de passe temporaire pour que l’administrateur puisse relancer l’affectation.
+        communityAssignmentPending = true;
+      }
+    }
+    return c.json({ id: created.user.id, email, name, role, temporaryPassword: password, mustChangePassword: true,
+      ...(communityAssignmentPending && { communityAssignmentPending }) }, 201);
   });
-  router.route('/media', adminMediaRoutes(r2 === undefined ? createR2Storage(config) : r2));
-  router.route('/breakfasts', adminBreakfastRoutes({ config, pool, r2 }));
+  const storage = r2 === undefined ? createR2Storage(config) : r2;
+  router.route('/media', adminMediaRoutes(storage));
+  router.route('/breakfasts', adminBreakfastRoutes({ config, pool, r2: storage }));
+  router.route('/communities', adminCommunitiesRoutes({ pool, r2: storage }));
+  router.route('/memberships', adminMembershipsRoutes({ pool }));
+  router.route('/members', adminMembersRoutes({ pool }));
+  router.route('/events', adminEventsRoutes({ pool, r2: storage }));
   return router;
 }

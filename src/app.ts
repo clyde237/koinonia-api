@@ -18,6 +18,8 @@ import { getBibleBooks, getBibleChapter, searchBible, getDailyVerse } from './bi
 import { generateBreakfastPdfBuffer } from './breakfasts.js';
 import { dbRowToBreakfastItem, findFeaturedMobileBreakfast, isRowVisibleToMobile, listPublishedBreakfasts, queryDbBreakfastById } from './breakfasts-repository.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
+import { mobileCommunityRoutes } from './community-routes.js';
+import { mobileEventRoutes } from './event-routes.js';
 import { MEDIA_FILE_LIMIT } from './media-library.js';
 import { createR2Storage, type R2Storage } from './r2.js';
 
@@ -134,6 +136,8 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2 }: Servi
     }) ?? c.json({ error: 'Média indisponible pour ce Breakfast.' }, 404);
   });
 
+  app.route('/api/communities', mobileCommunityRoutes({ config, pool, verifyIdentity, r2: storage }));
+  app.route('/api/events', mobileEventRoutes({ pool, r2: storage }));
   app.route('/api/admin', adminRoutes({ config, pool, r2: storage, auth: adminAuth ?? (config.ADMIN_AUTH_SECRET ? createAdminAuth(config) : undefined) }));
 
   app.use('/api/me/*', async (c, next) => {

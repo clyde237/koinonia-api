@@ -174,6 +174,13 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
       (!['published', 'archived'].includes(row.status) || permissions.includes('breakfasts:publish'));
   };
 
+  router.use('*', async (c, next) => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès aux Breakfasts refusé.' }, 403);
+    }
+    await next();
+  });
+
   router.get('/storage', async c => {
     if (storage) return c.json(await storage.getUsageStats());
     return c.json({ configured: false, totalBytes: 0, objectCount: 0, quotaBytes: R2_FREE_QUOTA_BYTES });

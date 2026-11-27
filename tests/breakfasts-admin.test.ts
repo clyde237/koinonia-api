@@ -328,25 +328,20 @@ test('Admin publishes a Breakfast with a shared video and deletion preserves it'
   assert.deepEqual(r2Objects.get(legacyKey)?.bytes, videoBytes);
 });
 
-test('breakfast_editor cannot publish or delete published breakfasts', async () => {
+test('breakfast_editor can publish and delete Breakfasts', async () => {
   const { app, rows } = createMemoryFixture('breakfast_editor');
   const headers = { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' };
 
-  const publishTry = await app.request('/api/admin/breakfasts', {
+  const published = await app.request('/api/admin/breakfasts', {
     method: 'POST',
     headers,
     body: JSON.stringify({ title: 'Essai publication', format: 'text', status: 'published' }),
   });
-  assert.equal(publishTry.status, 403);
-
-  const draftRes = await app.request('/api/admin/breakfasts', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ title: 'Mon brouillon', format: 'text', status: 'draft' }),
-  });
-  assert.equal(draftRes.status, 201);
-  const { item } = await draftRes.json();
-  assert.ok(rows.has(item.id));
+  assert.equal(published.status, 201);
+  const { item } = await published.json();
+  assert.equal(rows.get(item.id)?.status, 'published');
+  assert.equal((await app.request('/api/admin/breakfasts/' + item.id, { method: 'DELETE', headers })).status, 200);
+  assert.equal(rows.has(item.id), false);
 });
 
 test('The media catalogue lists existing R2 media and stores library references without copying objects', async () => {

@@ -233,3 +233,50 @@ export async function resolveMediaReferences(storage: R2Storage, references: Med
   });
   return patch;
 }
+
+/** Valide et résout une référence d'image facultative stockée sur R2. */
+export async function resolveR2ImageKey(
+  storage: R2Storage | null,
+  imageRef: string | null | undefined,
+): Promise<string | null | undefined> {
+  if (imageRef === undefined) return undefined;
+  if (imageRef === null || imageRef.trim() === '') return null;
+  if (!storage) {
+    throw new InvalidMediaError('Configurez Cloudflare R2 avant d’associer une image.');
+  }
+  const key = imageRef.trim();
+  if (libraryItem({ key, size: 0 })?.kind !== 'image' || !(await storage.headObject(key))) {
+    throw new InvalidMediaError('L’image sélectionnée est introuvable ou son format est incompatible.');
+  }
+  return key;
+}
+
+/** Sert une image R2 en HEAD ou redirection signée, sans exposer le bucket privé. */
+export async function serveR2Image(
+  request: Request,
+  storage: R2Storage | null,
+  imageKey: string | null,
+  options: { private?: boolean } = {},
+): Promise<Response | undefined> {
+  if (!imageKey || !storage) return undefined;
+  const format = classifyMedia(imageKey);
+  if (!format || format.kind !== 'image') return undefined;
+  const meta = await storage.headObject(imageKey);
+  if (!meta) return undefined;
+
+  const headers = new Headers({
+    'Content-Type': meta.contentType || format.mime,
+    'Content-Length': String(meta.size),
+    'Cache-Control': options.private ? 'no-store' : 'public, max-age=86400',
+  });
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+
+  const signed = await storage.getSignedMediaUrl(imageKey, {
+    contentType: meta.contentType || format.mime,
+    private: options.private,
+  });
+  return new Response(null, {
+    status: 302,
+    headers: { Location: signed, 'Cache-Control': options.private ? 'no-store' : 'public, max-age=300' },
+  });
+}

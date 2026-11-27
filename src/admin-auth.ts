@@ -29,7 +29,7 @@ export function createAdminAuth(config: Config) {
       database: { generateId: () => randomUUID() },
     },
     plugins: [admin({ defaultRole: 'breakfast_editor', adminRoles: ['owner', 'administrator'],
-      roles: { owner: adminAc, administrator: adminAc, breakfast_editor: userAc } })],
+      roles: { owner: adminAc, administrator: adminAc, breakfast_editor: userAc, community_admin: userAc, community_animator: userAc } })],
     onAPIError: { throw: true },
     logger: {
       level: 'warn',
