@@ -89,23 +89,55 @@ La réception d’un vrai e-mail et le parcours complet dans Expo Go sur le tél
 
 ### Médias des Breakfasts
 
-Placez les enregistrements sur le volume persistant de l’API, sous
-`DATA_DIR/breakfasts/<identifiant>/video.mp4` et/ou
-`DATA_DIR/breakfasts/<identifiant>/audio.mp3`. Par exemple, le Breakfast
-« La paix au milieu du bruit » utilise l’identifiant `peace`. Pour une
-lecture progressive, encodez les vidéos en MP4 H.264/AAC avec l’index
-au début du fichier (option `faststart` dans FFmpeg).
+Le catalogue public de l’application expose les Breakfasts publiés dans
+l’administration et les publications programmées dont la date est échue.
+Importer un fichier dans la médiathèque le rend disponible pour les éditeurs.
+Il apparaît dans l’application une fois associé à un Breakfast publié.
 
-Le catalogue publie les liens des médias déposés. La lecture et le
-téléchargement utilisent le même fichier et acceptent les plages d’octets.
-Le PDF est généré à partir du texte de chaque Breakfast.
+Renseignez les variables `R2_*` du fichier `.env.example` et installez FFmpeg
+et FFprobe sur le serveur de l’API. Dans l’éditeur, choisissez une vidéo, une
+couverture de lecture ou un PDF depuis la médiathèque. Les nouveaux fichiers
+importés depuis l’ordinateur sont enregistrés dans R2. Une vidéo déjà stockée
+en MP4 est réutilisée. Une miniature manquante est extraite de la vidéo et
+partagée entre les Breakfasts qui l’utilisent.
 
-Pour publier les quatre vidéos provisoires, installez FFmpeg et lancez
-`npm run media:breakfasts -- /chemin/vers/videos` depuis le dépôt API.
-Sans chemin explicite, la commande lit `../videos`. Elle reprend les
-pistes d’origine et place l’index MP4 en début de fichier. Les vidéos
-sont stockées dans `DATA_DIR`, à importer sur le serveur qui héberge l’API.
+La couverture de lecture et la miniature vidéo sont deux fichiers distincts.
+Les PDF associés sont servis dans leur version originale. En l’absence de PDF
+associé, l’API peut générer le document à partir du texte de la méditation.
 
-Le premier Breakfast vidéo importé dans l’ordre du catalogue est affiché
-à la une. Quand aucun des quatre fichiers n’est présent, la méditation
-écrite habituelle reste à la une.
+La commande `npm run media:breakfasts -- /chemin/vers/videos` reste disponible
+pour préparer localement les anciens médias avec FFmpeg et Poppler. Les fichiers
+créés sous `DATA_DIR` ne constituent pas des publications.
+
+## Administration web indépendante
+
+L’application mobile conserve son fournisseur Neon Auth existant. L’administration utilise une instance Better Auth propre dans la même API, avec les tables `koinonia_admin_auth_*`, un secret distinct et des cookies `koinonia-admin-v2` limités à `/api/admin`. La même adresse e-mail peut appartenir aux deux espaces avec des mots de passe différents. Une déconnexion ou un changement de mot de passe admin ne concerne que les sessions administratives.
+
+Configurer `ADMIN_AUTH_SECRET` avec une valeur aléatoire d’au moins 32 caractères (`openssl rand -hex 32`), puis :
+
+```bash
+npm run db:migrate
+npm run admin:bootstrap -- responsable@example.com
+```
+
+La migration `003_admin_auth` ajoute les tables administratives sans modifier les utilisateurs, mots de passe ou sessions de Neon Auth. L’ancien rattachement dans `koinonia_admins` ne donne plus accès à l’admin. La commande crée le responsable indépendant et conserve ses identifiants temporaires dans `.data/first-admin-independent.json`, fichier privé ignoré par Git. Transmettre le mot de passe au responsable et supprimer ce fichier après son remplacement obligatoire.
+
+Lancer `../koinonia-admin` sur http://localhost:5173 et autoriser cette origine dans `TRUSTED_ORIGINS`. En production, servir en HTTPS et faire suivre `/api` par le reverse proxy de l’origine admin. La session HttpOnly est vérifiée avant chaque opération ; aucun JWT mobile n’est accepté pour l’administration.
+
+| Route | Contrôle |
+| --- | --- |
+| `/api/admin/auth/sign-in/email`, `get-session`, `sign-out` | Session Better Auth administrative indépendante |
+| `/api/admin/auth/change-password` | Session active, ancien mot de passe valide, nouveau différent et au moins 12 caractères |
+| `GET /api/admin/me` | Session admin et compte actif |
+| `GET /api/admin/users` | Mot de passe initial remplacé et permission `admins:manage` |
+| `POST /api/admin/users` | Même contrôle ; création d’un administrateur ou éditeur avec un mot de passe temporaire |
+
+Les autres endpoints Better Auth, y compris l’inscription et les endpoints du plugin admin, ne sont pas exposés publiquement. Les appels POST vérifient l’origine et le format JSON. Les rôles et mots de passe sont stockés dans des tables différentes ; les permissions éditoriales restent à appliquer aux prochains endpoints métier.
+
+### Erreurs réseau et rapports de développement
+
+Les erreurs de connexion Neon sont reconnues dans `sourceError.cause`, notamment `ETIMEDOUT` et `ENETUNREACH`. L’API laisse au moins 1,5 seconde à Node pour chaque tentative de connexion IPv4/IPv6. La lecture des droits administratifs peut être rejouée une fois après une erreur réseau. Les écritures et transactions ne sont jamais répétées automatiquement.
+
+Les interruptions de base ou du fournisseur d’identité renvoient un statut 503 et un code `DATABASE_UNAVAILABLE` ou `AUTH_UNAVAILABLE`. Les journaux structurés précisent la route et le code réseau sans mot de passe ni chaîne PostgreSQL. `npm run db:check` permet de tester l’accès à la base.
+
+En `NODE_ENV=development`, `my-bad` ajoute dans le terminal un rapport avec les emplacements du code et les causes. Les erreurs sont nettoyées avant transmission au générateur de rapport : aucun corps de requête, cookie, mot de passe ni message brut de connexion n’y est joint. Ces rapports ne sont pas renvoyés au navigateur et ne sont pas générés en production.

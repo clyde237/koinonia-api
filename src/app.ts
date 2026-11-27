@@ -1,4 +1,8 @@
 import { Hono } from 'hono';
+import { adminRoutes } from './admin-routes.js';
+import { createAdminAuth, type AdminAuth } from './admin-auth.js';
+import { networkFailureCode, ServiceUnavailableError } from './service-errors.js';
+import { reportDevelopmentError } from './dev-diagnostics.js';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
 import { secureHeaders } from 'hono/secure-headers';
@@ -10,22 +14,35 @@ import type { Config } from './config.js';
 import type { createIdentityVerifier } from './identity.js';
 import { getProfile, profileSchema, saveProfile } from './profile.js';
 import { getBibleBooks, getBibleChapter, searchBible, getDailyVerse } from './bible.js';
-import { enrichBreakfastUrls, featuredBreakfast, getBreakfastById, generateBreakfastPdfBuffer, listBreakfasts } from './breakfasts.js';
+import { generateBreakfastPdfBuffer } from './breakfasts.js';
+import { dbRowToBreakfastItem, findFeaturedMobileBreakfast, isRowVisibleToMobile, listPublishedBreakfasts, queryDbBreakfastById } from './breakfasts-repository.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
+import { MEDIA_FILE_LIMIT } from './media-library.js';
+import { createR2Storage, type R2Storage } from './r2.js';
 
 type Context = { Variables: { userId: string } };
-type Services = { config: Config; pool: Database; verifyIdentity: ReturnType<typeof createIdentityVerifier> };
+type Services = { config: Config; pool: Database; verifyIdentity: ReturnType<typeof createIdentityVerifier>; adminAuth?: AdminAuth; r2?: R2Storage | null };
 
-export function createApp({ config, pool, verifyIdentity }: Services) {
+export function createApp({ config, pool, verifyIdentity, adminAuth, r2 }: Services) {
+  const storage = r2 !== undefined ? r2 : createR2Storage(config);
   const app = new Hono<Context>();
   app.use('*', secureHeaders());
   app.use('/api/*', cors({
     origin: origin => config.origins.includes(origin) ? origin : '', credentials: true,
     allowHeaders: ['Content-Type', 'X-Koinonia-Client', 'Authorization', 'Range'],
-    allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     exposeHeaders: ['Accept-Ranges', 'Content-Range', 'Content-Disposition'],
   }));
-  app.use('/api/*', bodyLimit({ maxSize: 3 * 1024 * 1024, onError: c => c.json({ error: 'Le fichier est trop volumineux.' }, 413) }));
+  // Les téléversements vidéo admin passent par compression FFmpeg avant R2 (limite 500 Mo) ; les autres routes restent à 3 Mo.
+  const defaultLimit = bodyLimit({ maxSize: 3 * 1024 * 1024, onError: c => c.json({ error: 'Le fichier est trop volumineux.' }, 413) });
+  const mediaUploadLimit = bodyLimit({ maxSize: MEDIA_FILE_LIMIT + 1024 * 1024, onError: c => c.json({ error: 'La vidéo dépasse la limite autorisée (500 Mo avant compression).' }, 413) });
+  app.use('/api/*', async (c, next) => {
+    if (c.req.method === 'POST' && c.req.path === '/api/admin/media') return next();
+    if (/^\/api\/admin\/breakfasts(?:\/|$)/.test(c.req.path) && c.req.header('Content-Type')?.startsWith('multipart/form-data')) {
+      return mediaUploadLimit(c, next);
+    }
+    return defaultLimit(c, next);
+  });
   app.get('/health', c => c.json({ status: 'ok' }));
 
   // Routes publiques Bible (Louis Segond 1910)
@@ -56,46 +73,67 @@ export function createApp({ config, pool, verifyIdentity }: Services) {
     return c.json(getDailyVerse(date));
   });
 
-  // Routes publiques Méditations & Breakfasts
-  app.get('/api/breakfasts', async c => c.json(await listBreakfasts(config.API_URL, config.DATA_DIR)));
-  app.get('/api/breakfasts/today', async c => c.json(await featuredBreakfast(config.API_URL, config.DATA_DIR)));
+  // Les clients mobiles utilisent l'hôte qu'ils ont réellement contacté en développement.
+  const breakfastBaseUrl = (requestUrl: string) => config.NODE_ENV === 'development'
+    ? new URL(requestUrl).origin : config.API_URL;
+
+  // La visibilité d’une publication peut changer après chaque action éditoriale.
+  app.use('/api/breakfasts', async (c, next) => { c.header('Cache-Control', 'no-store'); await next(); });
+  app.use('/api/breakfasts/*', async (c, next) => { c.header('Cache-Control', 'no-store'); await next(); });
+  app.get('/api/breakfasts', async c => c.json(await listPublishedBreakfasts(pool, breakfastBaseUrl(c.req.url))));
+  app.get('/api/breakfasts/today', async c => {
+    const today = await findFeaturedMobileBreakfast(pool, breakfastBaseUrl(c.req.url));
+    if (!today) return c.json({ error: 'Aucun Breakfast publié pour le moment.' }, 404);
+    return c.json(today);
+  });
+  const findPublished = async (id: string) => {
+    const row = await queryDbBreakfastById(pool, id);
+    return row && isRowVisibleToMobile(row) ? row : undefined;
+  };
   app.get('/api/breakfasts/:id', async c => {
-    const item = getBreakfastById(c.req.param('id'));
-    if (!item) return c.json({ error: 'Breakfast introuvable.' }, 404);
-    const breakfast = await enrichBreakfastUrls(item, config.API_URL, config.DATA_DIR);
-    if (breakfast.format === 'video' && !breakfast.videoUrl) {
-      return c.json({ error: 'Vidéo indisponible pour ce Breakfast.' }, 404);
-    }
-    return c.json(breakfast);
+    const row = await findPublished(c.req.param('id'));
+    if (!row) return c.json({ error: 'Breakfast introuvable.' }, 404);
+    return c.json(dbRowToBreakfastItem(row, breakfastBaseUrl(c.req.url)));
   });
 
   app.on(['GET', 'HEAD'], '/api/breakfasts/:id/media/:type', async c => {
-    const item = getBreakfastById(c.req.param('id'));
     const type = c.req.param('type');
-    if (!item || !isBreakfastMediaType(type)) return c.json({ error: 'Média introuvable.' }, 404);
-    return await serveBreakfastMedia(c.req.raw, config.DATA_DIR, item.id, type, false)
-      ?? c.json({ error: 'Média indisponible pour ce Breakfast.' }, 404);
+    if (!isBreakfastMediaType(type)) return c.json({ error: 'Média introuvable.' }, 404);
+    const row = await findPublished(c.req.param('id'));
+    if (!row) return c.json({ error: 'Média introuvable.' }, 404);
+    const keyOverride = { video: row.video_key, audio: row.audio_key, pdf: row.pdf_key, thumbnail: row.thumbnail_key, cover: row.cover_key }[type];
+    return await serveBreakfastMedia(c.req.raw, config.DATA_DIR, row.id, type, false, {
+      r2: storage, keyOverride, videoKey: row.video_key,
+    }) ?? c.json({ error: 'Média indisponible pour ce Breakfast.' }, 404);
   });
 
   app.on(['GET', 'HEAD'], '/api/breakfasts/:id/download/:type', async c => {
-    const item = getBreakfastById(c.req.param('id'));
     const type = c.req.param('type');
-    if (!item) return c.json({ error: 'Breakfast introuvable.' }, 404);
+    const row = await findPublished(c.req.param('id'));
+    if (!row) return c.json({ error: 'Breakfast introuvable.' }, 404);
 
     if (type === 'pdf') {
-      if (item.format === 'video') return c.json({ error: 'PDF indisponible pour ce Breakfast.' }, 404);
+      const original = await serveBreakfastMedia(c.req.raw, config.DATA_DIR, row.id, 'pdf', true, {
+        r2: storage, keyOverride: row.pdf_key,
+      });
+      if (original) return original;
+      const item = dbRowToBreakfastItem(row, breakfastBaseUrl(c.req.url));
+      if (item.format === 'video' && !item.text.trim()) return c.json({ error: 'PDF indisponible pour ce Breakfast.' }, 404);
       const pdf = generateBreakfastPdfBuffer(item);
       c.header('Content-Type', 'application/pdf');
       c.header('Content-Disposition', `attachment; filename="koinonia-breakfast-${item.id}.pdf"`);
       c.header('Content-Length', String(pdf.length));
       return c.req.method === 'HEAD' ? c.body(null) : c.body(new Uint8Array(pdf));
     }
-    if (!isBreakfastMediaType(type)) {
+    if (type !== 'video' && type !== 'audio') {
       return c.json({ error: 'Type de média non supporté. Valeurs acceptées : pdf, audio, video.' }, 400);
     }
-    return await serveBreakfastMedia(c.req.raw, config.DATA_DIR, item.id, type, true)
-      ?? c.json({ error: 'Média indisponible pour ce Breakfast.' }, 404);
+    return await serveBreakfastMedia(c.req.raw, config.DATA_DIR, row.id, type, true, {
+      r2: storage, keyOverride: type === 'video' ? row.video_key : row.audio_key,
+    }) ?? c.json({ error: 'Média indisponible pour ce Breakfast.' }, 404);
   });
+
+  app.route('/api/admin', adminRoutes({ config, pool, r2: storage, auth: adminAuth ?? (config.ADMIN_AUTH_SECRET ? createAdminAuth(config) : undefined) }));
 
   app.use('/api/me/*', async (c, next) => {
     c.header('Cache-Control', 'no-store');
@@ -103,7 +141,10 @@ export function createApp({ config, pool, verifyIdentity }: Services) {
     const token = header?.startsWith('Bearer ') ? header.slice(7) : '';
     if (!token) return c.json({ error: 'Votre session a expiré. Reconnectez-vous.' }, 401);
     try { c.set('userId', await verifyIdentity(token)); }
-    catch { return c.json({ error: 'Votre session a expiré. Reconnectez-vous.' }, 401); }
+    catch (error) {
+      if (error instanceof ServiceUnavailableError) throw error;
+      return c.json({ error: 'Votre session a expiré. Reconnectez-vous.' }, 401);
+    }
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
       // Les clients web étrangers doivent passer une prérequête CORS avant d'écrire.
       if (c.req.header('X-Koinonia-Client') !== 'mobile') return c.json({ error: 'Requête non autorisée.' }, 403);
@@ -161,9 +202,19 @@ export function createApp({ config, pool, verifyIdentity }: Services) {
     if (key && /^[a-f0-9-]+\.(jpg|png|webp)$/.test(key)) await unlink(join(config.DATA_DIR, 'avatars', key)).catch(() => {});
     return c.json({ removed: Boolean(result.rowCount) });
   });
-  app.onError((error, c) => {
+  app.onError(async (error, c) => {
     const code = 'code' in error && typeof error.code === 'string' && /^[A-Z0-9_]{1,40}$/.test(error.code) ? error.code : 'INTERNAL_ERROR';
-    console.error('Une requête de l’API a échoué.', code);
+    console.error('Une requête de l’API a échoué.', {
+      method: c.req.method, path: c.req.path, code, networkCode: networkFailureCode(error),
+    });
+    if (config.NODE_ENV === 'development') await reportDevelopmentError(error);
+    if (!(error instanceof ServiceUnavailableError) && networkFailureCode(error)) {
+      const unavailable = new ServiceUnavailableError('DATABASE_UNAVAILABLE', error);
+      return c.json({ error: unavailable.message, message: unavailable.message, code: unavailable.code }, 503);
+    }
+    if (error instanceof ServiceUnavailableError) {
+      return c.json({ error: error.message, message: error.message, code: error.code }, 503);
+    }
     return c.json({ error: 'Le service est temporairement indisponible. Réessayez.' }, 500);
   });
   return app;

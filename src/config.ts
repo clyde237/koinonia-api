@@ -2,13 +2,21 @@ import 'dotenv/config';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 
+const emptyToUndefined = (value: unknown) => (typeof value === 'string' && value.trim() === '' ? undefined : value);
+
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   HOST: z.string().default('0.0.0.0'), PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   API_URL: z.url(), NEON_AUTH_URL: z.url(), NEON_AUTH_JWKS_URL: z.url(),
   DATABASE_URL: z.string().startsWith('postgresql://'), DIRECT_DATABASE_URL: z.string().startsWith('postgresql://'),
-  TRUSTED_ORIGINS: z.string().default('http://localhost:8081'),
+  ADMIN_AUTH_SECRET: z.preprocess(emptyToUndefined, z.string().min(32).optional()),
+  TRUSTED_ORIGINS: z.string().default('http://localhost:8081,http://localhost:5173'),
   DATA_DIR: z.string().default('.data'),
+  R2_ACCOUNT_ID: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  R2_ACCESS_KEY_ID: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  R2_SECRET_ACCESS_KEY: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  R2_BUCKET_NAME: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  R2_PUBLIC_URL: z.preprocess(emptyToUndefined, z.url().optional()),
 });
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env) {

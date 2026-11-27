@@ -1,16 +1,21 @@
-import { open, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { breakfastMediaKey, type R2Storage } from './r2.js';
+import { ensureVideoPoster } from './media-library.js';
 
 const media = {
   video: { file: 'video.mp4', contentType: 'video/mp4', extension: 'mp4' },
+  pdf: { file: 'document.pdf', contentType: 'application/pdf', extension: 'pdf' },
+  cover: { file: 'cover.jpg', contentType: 'image/jpeg', extension: 'jpg' },
+  thumbnail: { file: 'thumbnail.jpg', contentType: 'image/jpeg', extension: 'jpg' },
   audio: { file: 'audio.mp3', contentType: 'audio/mpeg', extension: 'mp3' },
 } as const;
 
 type MediaType = keyof typeof media;
 
 export function isBreakfastMediaType(type: string): type is MediaType {
-  return type === 'video' || type === 'audio';
+  return type === 'video' || type === 'audio' || type === 'thumbnail' || type === 'cover' || type === 'pdf';
 }
 
 function mediaPath(dataDir: string, id: string, type: MediaType) {
@@ -19,16 +24,6 @@ function mediaPath(dataDir: string, id: string, type: MediaType) {
 
 function isMissing(error: unknown) {
   return (error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR';
-}
-
-export async function hasBreakfastMedia(dataDir: string, id: string, type: MediaType) {
-  try {
-    const file = await stat(mediaPath(dataDir, id, type));
-    return file.isFile() && file.size > 0;
-  } catch (error) {
-    if (isMissing(error)) return false;
-    throw error;
-  }
 }
 
 function byteRange(header: string | null, size: number) {
@@ -43,7 +38,50 @@ function byteRange(header: string | null, size: number) {
 
 export async function serveBreakfastMedia(
   request: Request, dataDir: string, id: string, type: MediaType, attachment: boolean,
+  options: { r2?: R2Storage | null; keyOverride?: string | null; videoKey?: string | null; private?: boolean } = {},
 ) {
+  const videoKey = type === 'thumbnail' ? options.videoKey : undefined;
+  if (options.keyOverride === null && !videoKey) return null;
+  const localKey = breakfastMediaKey(id, media[type].file);
+  if (options.r2) {
+    let key = options.keyOverride ?? localKey;
+    let meta = options.keyOverride === null ? null : await options.r2.headObject(key);
+    if (!meta && videoKey) {
+      const posterKey = await ensureVideoPoster(options.r2, videoKey);
+      if (posterKey) {
+        key = posterKey;
+        meta = await options.r2.headObject(key);
+      }
+    }
+    if (meta) {
+      const { extension, contentType } = media[type];
+      if (request.method === 'HEAD') {
+        const headers = new Headers({
+          'Accept-Ranges': 'bytes',
+          'Content-Type': meta.contentType || contentType,
+          'Content-Disposition': `${attachment ? 'attachment' : 'inline'}; filename="koinonia-breakfast-${id}.${extension}"`,
+          ...(meta.size > 0 ? { 'Content-Length': String(meta.size) } : {}),
+        });
+        return new Response(null, { status: 200, headers });
+      }
+      const signedUrl = await options.r2.getSignedMediaUrl(key, {
+        ...(attachment ? { filename: `koinonia-breakfast-${id}.${extension}`, attachment } : {}),
+        expiresIn: options.private ? 900 : 3600,
+        private: options.private,
+      });
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: signedUrl,
+          'Cache-Control': 'private, no-store',
+        },
+      });
+    }
+  }
+
+  if (options.keyOverride && options.keyOverride !== localKey) return null;
+  if (options.keyOverride === null && videoKey !== breakfastMediaKey(id, media.video.file)) return null;
+
   const file = await open(mediaPath(dataDir, id, type), 'r').catch(error => {
     if (isMissing(error)) return null;
     throw error;

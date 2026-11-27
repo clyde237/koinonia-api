@@ -1,6 +1,3 @@
-import { hasBreakfastMedia } from './breakfast-media.js';
-import { SEED_BREAKFAST_VIDEOS } from './seed-breakfasts.js';
-
 export type BreakfastFormat = 'video' | 'text' | 'both';
 
 export type BreakfastItem = {
@@ -19,145 +16,13 @@ export type BreakfastItem = {
   text: string;
   prayer: string;
   videoDurationSeconds: number;
+  publishedOn?: string;
+  thumbnailUrl?: string;
+  coverUrl?: string;
   videoUrl?: string;
   audioUrl?: string;
   pdfUrl?: string;
 };
-
-const WRITTEN_BREAKFASTS: BreakfastItem[] = [
-  {
-    id: 'peace',
-    title: 'La paix au milieu du bruit',
-    date: 'Aujourd’hui, 19 nov.',
-    formattedDate: 'Jeudi 19 novembre 2026',
-    duration: '12 min',
-    readTime: '6 min de lecture',
-    format: 'both',
-    scriptureRef: 'Jean 15.4-5',
-    scriptureText: '« Demeurez en moi, et je demeurerai en vous. Comme le sarment ne peut de lui-même porter du fruit, s’il ne demeure attaché au cep, ainsi vous ne le pouvez non plus, si vous ne demeurez en moi. »',
-    author: 'Pasteur Selwyn',
-    tags: ['Paix', 'Communion', 'Silence'],
-    summary: 'Apprendre à faire silence dans un quotidien bruyant pour entendre le murmure de la présence divine.',
-    text: `Au milieu des sollicitations incessantes, des notifications et des urgences du quotidien, notre esprit peut facilement devenir encombré. Nous courons après le temps, nous inquiétons pour le lendemain, et nous oublions la source même de notre paix.
-
-Jésus nous adresse cette invitation fondamentale : « Demeurez en moi ». Demeurer n’est pas un effort anxieux, c’est une posture de repos intérieur. C’est choisir, même pendant quelques minutes au lever du jour, de déposer nos fardeaux et de nous rappeler que nous ne sommes pas seuls.
-
-La paix que le Seigneur communique ne dépend pas de l’absence de problèmes extérieurs. Elle naît de l’assurance de sa présence constante à nos côtés. Dès aujourd’hui, lorsque vous sentirez l’agitation monter, prenez une profonde inspiration, fermez les yeux un court instant et redites dans votre cœur : « Seigneur, je demeure en toi ».`,
-    prayer: `Seigneur, je dépose entre tes mains toutes les agitations de cette journée. Remplis mon esprit de ta sainte paix et apprends-moi à demeurer attaché à toi en chaque circonstance. Amen.`,
-    videoDurationSeconds: 735,
-  },
-  {
-    id: 'rest',
-    title: 'Le repos véritable en Dieu',
-    date: 'Hier, 18 nov.',
-    formattedDate: 'Mercredi 18 novembre 2026',
-    duration: '8 min',
-    readTime: '5 min de lecture',
-    format: 'both',
-    scriptureRef: 'Matthieu 11.28-30',
-    scriptureText: '« Venez à moi, vous tous qui êtes fatigués et chargés, et je vous donnerai du repos. Prenez mon joug sur vous et recevez mes instructions... »',
-    author: 'Frère Philippe',
-    tags: ['Repos', 'Fardeau', 'Confiance'],
-    summary: 'Décharger son cœur devant le Père pour recevoir un renouvellement intérieur.',
-    text: `Le monde nous pousse constamment à la performance et à l’autosuffisance. Mais Dieu sait combien nos cœurs peuvent être fatigués et accablés sous le poids des responsabilités.
-
-Prendre du repos en Dieu, ce n’est pas simplement dormir ou cesser ses activités professionnelles. C’est relâcher la tension spirituelle, accepter que nous ne pouvons pas tout contrôler et remettre le gouvernail de nos vies entre ses mains aimantes.
-
-Son joug est doux et son fardeau léger parce qu’Il porte l’essentiel avec nous. Abandonnez-lui vos inquiétudes ce matin.`,
-    prayer: `Père céleste, je viens à toi avec ma fatigue et mes soucis. Merci de porter ce qui m’écrase et d’accorder à mon âme le repos véritable dont elle a besoin. Amen.`,
-    videoDurationSeconds: 510,
-  },
-  {
-    id: 'faith',
-    title: 'Marcher par la foi, un pas après l’autre',
-    date: '17 nov. 2026',
-    formattedDate: 'Mardi 17 novembre 2026',
-    duration: '10 min',
-    readTime: '4 min de lecture',
-    format: 'both',
-    scriptureRef: '2 Corinthiens 5.7',
-    scriptureText: '« Car nous marchons par la foi et non par la vue. »',
-    author: 'Équipe Koinonia',
-    tags: ['Foi', 'Direction', 'Confiance'],
-    summary: 'Avancer avec assurance même lorsque le chemin à venir n’est pas complètement éclairé.',
-    text: `Marcher par la foi n’est pas l’absence de doutes passagers, c’est la résolution de continuer à obéir et à faire confiance même lorsque les circonstances semblent contraires.
-
-Dieu ne nous révèle pas toujours les dix prochaines étapes de notre voyage spirituel ; Il nous donne la lumière nécessaire pour le prochain pas. C’est dans cette dépendance quotidienne que notre relation avec Lui grandit et s’enracine.`,
-    prayer: `Seigneur, affermis ma foi lorsque mes yeux ne voient pas l’issue. Donne-moi le courage de faire le prochain pas dans l’obéissance à ta parole. Amen.`,
-    videoDurationSeconds: 615,
-  },
-  {
-    id: 'communion',
-    title: 'La communion fraternelle vivante',
-    date: '16 nov. 2026',
-    formattedDate: 'Lundi 16 novembre 2026',
-    duration: '11 min',
-    readTime: '5 min de lecture',
-    format: 'both',
-    scriptureRef: 'Actes 2.42',
-    scriptureText: '« Ils persévéraient dans l’enseignement des apôtres, dans la communion fraternelle, dans la fraction du pain, et dans les prières. »',
-    author: 'Sœur Marie-Ange',
-    tags: ['Communion', 'Église', 'Unité'],
-    summary: 'La force de grandir ensemble dans l’amour fraternel et le soutien mutuel.',
-    text: `Koinonia, c’est le partage profond, la communion des cœurs rachetés par le Christ. La vie chrétienne n’a jamais été conçue pour être vécue en solitaire.
-
-Lorsque nous partageons nos joies, nos fardeaux et notre foi, l’Esprit Saint agit avec une puissance renouvelée. Prenons le temps d’encourager un frère ou une sœur aujourd’hui.`,
-    prayer: `Père, ouvre mon cœur à mes frères et sœurs. Fais de moi un instrument de paix, d’édification et d’encouragement dans ma communauté. Amen.`,
-    videoDurationSeconds: 670,
-  },
-];
-
-const SEED_VIDEO_BREAKFASTS: BreakfastItem[] = SEED_BREAKFAST_VIDEOS.map(video => ({
-  id: video.id,
-  title: video.title,
-  duration: `${Math.floor(video.durationSeconds / 60)}:${String(video.durationSeconds % 60).padStart(2, '0')}`,
-  videoDurationSeconds: video.durationSeconds,
-  format: 'video',
-  date: '',
-  formattedDate: '',
-  readTime: '',
-  scriptureRef: '',
-  scriptureText: '',
-  author: '',
-  tags: [],
-  summary: '',
-  text: '',
-  prayer: '',
-}));
-
-export async function listBreakfasts(baseUrl: string, dataDir: string): Promise<BreakfastItem[]> {
-  const items = await Promise.all(
-    [...SEED_VIDEO_BREAKFASTS, ...WRITTEN_BREAKFASTS].map(item => enrichBreakfastUrls(item, baseUrl, dataDir)),
-  );
-  return items.filter(item => item.format !== 'video' || item.videoUrl);
-}
-
-export async function featuredBreakfast(baseUrl: string, dataDir: string): Promise<BreakfastItem> {
-  for (const item of SEED_VIDEO_BREAKFASTS) {
-    const featured = await enrichBreakfastUrls(item, baseUrl, dataDir);
-    if (featured.videoUrl) return featured;
-  }
-  return enrichBreakfastUrls(WRITTEN_BREAKFASTS[0], baseUrl, dataDir);
-}
-
-export async function enrichBreakfastUrls(item: BreakfastItem, baseUrl: string, dataDir: string): Promise<BreakfastItem> {
-  const [hasVideo, hasAudio] = await Promise.all([
-    hasBreakfastMedia(dataDir, item.id, 'video'),
-    hasBreakfastMedia(dataDir, item.id, 'audio'),
-  ]);
-  const url = `${baseUrl}/api/breakfasts/${item.id}`;
-  return {
-    ...item,
-    ...(hasVideo && { videoUrl: `${url}/media/video` }),
-    ...(hasAudio && { audioUrl: `${url}/media/audio` }),
-    ...(item.format !== 'video' && { pdfUrl: `${url}/download/pdf` }),
-  };
-}
-
-export function getBreakfastById(id: string): BreakfastItem | undefined {
-  const key = id.toLowerCase();
-  return SEED_VIDEO_BREAKFASTS.find(item => item.id === key) ?? WRITTEN_BREAKFASTS.find(item => item.id === key);
-}
 
 /**
  * Génère un document PDF binaire standard (PDF 1.4) sans dépendance tierce lourde.

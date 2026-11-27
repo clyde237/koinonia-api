@@ -5,15 +5,36 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
 import { SEED_BREAKFAST_VIDEOS } from '../src/seed-breakfasts.js';
-import { generateBreakfastPdfBuffer, getBreakfastById } from '../src/breakfasts.js';
+import { generateBreakfastPdfBuffer } from '../src/breakfasts.js';
+import { dbRowToBreakfastItem, type DbBreakfastRow } from '../src/breakfasts-repository.js';
+
+function rowFor(id: string, values: Partial<DbBreakfastRow> = {}): DbBreakfastRow {
+  return {
+    id, title: 'Une méditation publiée', summary: '', body: 'Le texte de la méditation.',
+    prayer: '', author: 'Koinonia', scripture_ref: 'Jean 15.4', scripture_text: '',
+    tags: [], format: 'both', status: 'published', published_on: '2026-11-21',
+    publish_time: '06:00', duration_seconds: 60, video_key: 'breakfasts/' + id + '/video.mp4',
+    audio_key: null, pdf_key: null, thumbnail_key: null, cover_key: null, video_size_bytes: 0,
+    video_original_bytes: 0, created_by: 'admin', updated_by: 'admin',
+    created_at: '2026-11-21T06:00:00Z', updated_at: '2026-11-21T06:00:00Z', ...values,
+  };
+}
+
+function catalogueDb(rows: DbBreakfastRow[]) {
+  return {
+    async query(_sql: string, params: string[] = []) {
+      return { rows: params.length ? rows.filter(row => row.id === params[0]) : rows };
+    },
+  } as unknown as Parameters<typeof createApp>[0]['pool'];
+}
 
 test('Breakfasts API generates a PDF from the meditation', () => {
-  const item = getBreakfastById('peace')!;
+  const item = dbRowToBreakfastItem(rowFor('peace'), 'http://localhost:3000');
   const pdf = generateBreakfastPdfBuffer(item).toString('utf8');
   assert.ok(pdf.startsWith('%PDF-1.4'));
   assert.ok(pdf.includes('%%EOF'));
   assert.ok(pdf.includes('/Type /Catalog'));
-  assert.ok(pdf.includes(item.title));
+  assert.ok(pdf.includes('Une meditation publiee'));
 });
 
 test('Breakfasts API exposes available media and serves the same bytes for playback and download', async t => {
@@ -33,14 +54,14 @@ test('Breakfasts API exposes available media and serves the same bytes for playb
       PORT: 3000,
       NODE_ENV: 'test',
     } as Parameters<typeof createApp>[0]['config'],
-    pool: {} as Parameters<typeof createApp>[0]['pool'],
+    pool: catalogueDb([rowFor('peace')]),
     verifyIdentity: async () => 'user_123',
   });
 
   const list = await app.request('/api/breakfasts');
   assert.equal(list.status, 200);
   const catalogue = await list.json();
-  assert.equal(catalogue.length, 4);
+  assert.equal(catalogue.length, 1);
 
   const today = await app.request('/api/breakfasts/today');
   assert.equal(today.status, 200);
@@ -92,42 +113,98 @@ test('Breakfasts API exposes available media and serves the same bytes for playb
   assert.match(await pdf.text(), /^%PDF-1\.4/);
 });
 
-test('imported video meditations lead the catalogue and the first available video is featured', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'koinonia-seed-breakfasts-'));
+test('local demonstration media and unpublished records never enter the public catalogue', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'koinonia-unpublished-breakfasts-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  const demo = SEED_BREAKFAST_VIDEOS[0].id;
+  const folder = join(root, 'breakfasts', demo);
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, 'video.mp4'), 'an old video file');
+  const rows = [rowFor('private', { status: 'draft' }), rowFor('archived', { status: 'archived' }),
+    rowFor('scheduled', { status: 'scheduled', published_on: '2099-11-22' })];
   const app = createApp({
-    config: {
-      API_URL: 'http://localhost:3000',
-      DATA_DIR: root,
-      origins: [],
-    } as Parameters<typeof createApp>[0]['config'],
-    pool: {} as Parameters<typeof createApp>[0]['pool'],
+    config: { API_URL: 'http://localhost:3000', DATA_DIR: root, origins: [] } as Parameters<typeof createApp>[0]['config'],
+    pool: catalogueDb(rows),
     verifyIdentity: async () => 'user_123',
   });
+  assert.deepEqual(await (await app.request('/api/breakfasts')).json(), []);
+  assert.equal((await app.request('/api/breakfasts/today')).status, 404);
+  assert.equal((await app.request('/api/breakfasts/' + demo)).status, 404);
+  assert.equal((await app.request('/api/breakfasts/' + demo + '/media/video')).status, 404);
+  rows.push(rowFor('publication-admin'));
+  assert.equal((await (await app.request('/api/breakfasts/today')).json()).id, 'publication-admin');
+  const items = await (await app.request('/api/breakfasts')).json();
+  assert.deepEqual(items.map((item: { id: string }) => item.id), ['publication-admin']);
+});
 
-  const [first, second] = SEED_BREAKFAST_VIDEOS;
-  const seedMp4 = (id: string) => join(root, 'breakfasts', id, 'video.mp4');
-  const publish = async (id: string) => {
-    await mkdir(join(root, 'breakfasts', id), { recursive: true });
-    await writeFile(seedMp4(id), 'video fixture');
-  };
-  await publish(second.id);
+test('development catalogue and thumbnails follow the LAN request origin', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'koinonia-lan-media-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const id = SEED_BREAKFAST_VIDEOS[0].id;
+  const directory = join(root, 'breakfasts', id);
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'video.mp4'), 'video');
+  const thumbnail = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  await writeFile(join(directory, 'thumbnail.jpg'), thumbnail);
+  const app = createApp({
+    config: { API_URL: 'http://localhost:3000', DATA_DIR: root, NODE_ENV: 'development', origins: [] } as Parameters<typeof createApp>[0]['config'],
+    pool: catalogueDb([rowFor(id)]),
+    verifyIdentity: async () => 'user_123',
+  });
+  const origin = 'http://192.168.1.40:3000';
+  for (const endpoint of ['/api/breakfasts/today', '/api/breakfasts/' + id]) {
+    const item = await (await app.request(origin + endpoint)).json();
+    assert.equal(new URL(item.videoUrl).origin, origin);
+    assert.equal(new URL(item.thumbnailUrl).origin, origin);
+    const image = await app.request(item.thumbnailUrl);
+    assert.equal(image.status, 200);
+    assert.equal(image.headers.get('content-type'), 'image/jpeg');
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()), thumbnail);
+    assert.equal(item.publishedOn, '2026-11-21');
+  }
+});
 
-  const fallback = await (await app.request('/api/breakfasts/today')).json();
-  assert.equal(fallback.id, second.id);
-  assert.equal((await app.request(`/api/breakfasts/${first.id}`)).status, 404);
-  await Promise.all(SEED_BREAKFAST_VIDEOS.map(video => publish(video.id)));
-
-  const today = await (await app.request('/api/breakfasts/today')).json();
-  assert.equal(today.id, first.id);
-  assert.equal(today.title, first.title);
-  assert.equal(today.format, 'video');
-  assert.equal(today.duration, '9:42');
-  assert.equal(today.pdfUrl, undefined);
-  assert.equal((await app.request(`/api/breakfasts/${first.id}/download/pdf`)).status, 404);
-
+test('a published video serves its selected PDF and reading cover independently of its poster', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'koinonia-reading-assets-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const rows: DbBreakfastRow[] = [];
+  const app = createApp({
+    config: { API_URL: 'http://localhost:3000', DATA_DIR: root, origins: [] } as Parameters<typeof createApp>[0]['config'],
+    pool: catalogueDb(rows),
+    verifyIdentity: async () => 'user_123',
+  });
+  for (const seed of SEED_BREAKFAST_VIDEOS) {
+    const directory = join(root, 'breakfasts', seed.id);
+    const reading = { scriptureRef: 'Jean 15.4', summary: seed.title + ' introduction', text: seed.title + ' texte intégral.', readTime: '2 min de lecture' };
+    const pdf = Buffer.from('%PDF-1.4 original ' + seed.id);
+    const cover = Buffer.from('original JPEG ' + seed.id);
+    rows.push(rowFor(seed.id, {
+      title: seed.title, summary: reading.summary, body: reading.text, scripture_ref: reading.scriptureRef,
+      cover_key: 'breakfasts/' + seed.id + '/cover.jpg', pdf_key: 'breakfasts/' + seed.id + '/document.pdf',
+    }));
+    await mkdir(directory, { recursive: true });
+    await Promise.all([
+      writeFile(join(directory, 'video.mp4'), 'video ' + seed.id),
+      writeFile(join(directory, 'document.pdf'), pdf),
+      writeFile(join(directory, 'cover.jpg'), cover),
+      writeFile(join(directory, 'thumbnail.jpg'), 'a different frame from the video'),
+    ]);
+    const detail = await (await app.request('/api/breakfasts/' + seed.id)).json();
+    assert.equal(detail.id, seed.id);
+    assert.equal(detail.format, 'both');
+    assert.equal(detail.text, reading.text);
+    assert.equal(detail.summary, reading.summary);
+    assert.equal(detail.scriptureRef, reading.scriptureRef);
+    const document = await app.request(new URL(detail.pdfUrl).pathname);
+    assert.equal(document.headers.get('content-type'), 'application/pdf');
+    assert.deepEqual(Buffer.from(await document.arrayBuffer()), pdf);
+    const image = await app.request(new URL(detail.coverUrl).pathname);
+    assert.equal(image.headers.get('content-type'), 'image/jpeg');
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()), cover);
+    assert.equal(await (await app.request(detail.thumbnailUrl)).text(), 'a different frame from the video');
+  }
   const catalogue = await (await app.request('/api/breakfasts')).json();
-  assert.deepEqual(catalogue.filter((item: { format: string }) => item.format === 'video')
-    .map((item: { id: string }) => item.id), SEED_BREAKFAST_VIDEOS.map(video => video.id));
-  assert.ok(catalogue.find((item: { id: string; pdfUrl?: string }) => item.id === 'peace')?.pdfUrl);
+  for (const seed of SEED_BREAKFAST_VIDEOS) {
+    assert.equal(catalogue.filter((item: { id: string }) => item.id === seed.id).length, 1);
+  }
 });

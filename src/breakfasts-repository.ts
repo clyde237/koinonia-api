@@ -1,0 +1,374 @@
+import { randomBytes } from 'node:crypto';
+import type { Database } from './db.js';
+import type { R2Storage } from './r2.js';
+import type { BreakfastFormat, BreakfastItem } from './breakfasts.js';
+
+export type BreakfastStatus = 'published' | 'scheduled' | 'draft' | 'archived';
+
+export type DbBreakfastRow = {
+  id: string;
+  title: string;
+  summary: string;
+  body: string;
+  prayer: string;
+  author: string;
+  scripture_ref: string;
+  scripture_text: string;
+  tags: string[];
+  format: BreakfastFormat;
+  status: BreakfastStatus;
+  published_on: string | Date | null;
+  publish_time: string;
+  duration_seconds: number;
+  video_key: string | null;
+  audio_key: string | null;
+  pdf_key: string | null;
+  thumbnail_key: string | null;
+  cover_key: string | null;
+  video_size_bytes: string | number;
+  video_original_bytes: string | number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string | Date;
+  updated_at: string | Date;
+  revision?: string;
+};
+
+export type AdminBreakfastRecord = BreakfastItem & {
+  status: BreakfastStatus;
+  publishTime: string;
+  source: 'database';
+  hasVideo: boolean;
+  hasAudio: boolean;
+  hasPdf: boolean;
+  hasThumbnail: boolean;
+  hasCover: boolean;
+  videoSizeBytes: number;
+  videoOriginalBytes: number;
+  storage: 'r2' | 'local';
+  createdAt?: string;
+  updatedAt?: string;
+};
+
+export type BreakfastWriteInput = {
+  id?: string;
+  title: string;
+  summary?: string;
+  text?: string;
+  prayer?: string;
+  author?: string;
+  scriptureRef?: string;
+  scriptureText?: string;
+  tags?: string[];
+  format: BreakfastFormat;
+  status: BreakfastStatus;
+  publishedOn?: string | null;
+  publishTime?: string;
+  durationSeconds?: number;
+};
+
+const DOUALA_TZ = 'Africa/Douala';
+
+export function hasQueryPool(pool: unknown): pool is Database {
+  return Boolean(pool && typeof (pool as Database).query === 'function');
+}
+
+function toIsoDate(value: string | Date | null | undefined): string | undefined {
+  if (!value) return undefined;
+  if (value instanceof Date) {
+    return new Intl.DateTimeFormat('sv-SE', { timeZone: DOUALA_TZ }).format(value);
+  }
+  const str = String(value);
+  return str.length >= 10 ? str.slice(0, 10) : undefined;
+}
+
+function formatDurationLabel(seconds: number, format: BreakfastFormat): string {
+  if (seconds > 0) {
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  }
+  return format === 'text' ? 'Lecture' : '0:00';
+}
+
+function formatReadTime(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  const words = trimmed.split(/\s+/).length;
+  return `${Math.max(1, Math.ceil(words / 200))} min de lecture`;
+}
+
+export function slugifyBreakfastTitle(title: string): string {
+  const base = title
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return base || 'breakfast';
+}
+
+export function isScheduledDue(publishedOn: string | undefined, publishTime: string): boolean {
+  if (!publishedOn) return false;
+  const time = /^\d{2}:\d{2}$/.test(publishTime) ? publishTime : '06:00';
+  const targetMs = Date.parse(`${publishedOn}T${time}:00+01:00`);
+  return Number.isFinite(targetMs) && targetMs <= Date.now();
+}
+
+export function isRowVisibleToMobile(row: DbBreakfastRow): boolean {
+  if (row.status === 'published') return true;
+  if (row.status === 'scheduled') {
+    return isScheduledDue(toIsoDate(row.published_on), row.publish_time);
+  }
+  return false;
+}
+
+export function dbRowToBreakfastItem(row: DbBreakfastRow, baseUrl: string): BreakfastItem {
+  const publishedOn = toIsoDate(row.published_on) ?? toIsoDate(row.created_at) ?? new Intl.DateTimeFormat('sv-SE', { timeZone: DOUALA_TZ }).format(new Date());
+  const dateObj = new Date(`${publishedOn}T12:00:00Z`);
+  const dateLabel = Number.isNaN(dateObj.getTime())
+    ? publishedOn
+    : dateObj.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', timeZone: DOUALA_TZ });
+  const formattedDate = Number.isNaN(dateObj.getTime())
+    ? publishedOn
+    : dateObj.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: DOUALA_TZ });
+
+  const url = `${baseUrl}/api/breakfasts/${encodeURIComponent(row.id)}`;
+  const version = encodeURIComponent(String(new Date(row.updated_at).getTime()));
+  const durationSeconds = Number(row.duration_seconds ?? 0);
+
+  return {
+    id: row.id,
+    title: row.title,
+    date: dateLabel,
+    formattedDate,
+    duration: formatDurationLabel(durationSeconds, row.format),
+    readTime: formatReadTime(row.body),
+    format: row.format,
+    scriptureRef: row.scripture_ref,
+    scriptureText: row.scripture_text,
+    author: row.author || 'Koinonia',
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    summary: row.summary,
+    text: row.body,
+    prayer: row.prayer,
+    videoDurationSeconds: durationSeconds,
+    publishedOn,
+    ...(row.cover_key ? { coverUrl: `${url}/media/cover?v=${version}` } : {}),
+    ...((row.thumbnail_key || row.video_key) ? { thumbnailUrl: `${url}/media/thumbnail?v=${version}` } : {}),
+    ...(row.video_key ? { videoUrl: `${url}/media/video` } : {}),
+    ...(row.audio_key ? { audioUrl: `${url}/media/audio` } : {}),
+    ...((row.pdf_key || row.format !== 'video' || row.body.trim().length > 0) ? { pdfUrl: `${url}/download/pdf` } : {}),
+  };
+}
+
+export function dbRowToAdminRecord(row: DbBreakfastRow, baseUrl: string, r2: R2Storage | null): AdminBreakfastRecord {
+  const item = dbRowToBreakfastItem(row, baseUrl);
+  const media = `/api/admin/breakfasts/${encodeURIComponent(row.id)}/media`;
+  const version = encodeURIComponent(String(new Date(row.updated_at).getTime()));
+  return {
+    ...item,
+    coverUrl: row.cover_key ? `${media}/cover?v=${version}` : undefined,
+    thumbnailUrl: (row.thumbnail_key || row.video_key) ? `${media}/thumbnail?v=${version}` : undefined,
+    videoUrl: row.video_key ? `${media}/video?v=${version}` : undefined,
+    audioUrl: row.audio_key ? `${media}/audio` : undefined,
+    pdfUrl: row.pdf_key ? `${media}/pdf` : undefined,
+    status: row.status,
+    publishTime: row.publish_time || '06:00',
+    source: 'database',
+    hasVideo: Boolean(row.video_key),
+    hasAudio: Boolean(row.audio_key),
+    hasPdf: Boolean(row.pdf_key),
+    hasThumbnail: Boolean(row.thumbnail_key || row.video_key),
+    hasCover: Boolean(row.cover_key),
+    videoSizeBytes: Number(row.video_size_bytes ?? 0),
+    videoOriginalBytes: Number(row.video_original_bytes ?? 0),
+    storage: r2 ? 'r2' : 'local',
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
+  };
+}
+
+const COLUMNS = `
+  id, title, summary, body, prayer, author, scripture_ref, scripture_text, tags,
+  format, status, published_on, publish_time, duration_seconds,
+  video_key, audio_key, pdf_key, thumbnail_key, cover_key,
+  video_size_bytes, video_original_bytes, created_by, updated_by, created_at, updated_at, updated_at::text AS revision
+`;
+
+export async function queryAllDbBreakfastRows(pool: unknown): Promise<DbBreakfastRow[]> {
+  if (!hasQueryPool(pool)) return [];
+  try {
+    const res = await pool.query(
+      `SELECT ${COLUMNS} FROM koinonia_breakfasts ORDER BY published_on DESC NULLS LAST, created_at DESC`,
+      [],
+      { retryRead: true },
+    );
+    return (res.rows ?? []) as DbBreakfastRow[];
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    // Table non encore migrée dans un environnement vierge : ne pas bloquer le catalogue seed.
+    if (code === '42P01') return [];
+    throw error;
+  }
+}
+
+export async function queryDbBreakfastById(pool: unknown, id: string): Promise<DbBreakfastRow | undefined> {
+  if (!hasQueryPool(pool)) return undefined;
+  try {
+    const res = await pool.query(
+      `SELECT ${COLUMNS} FROM koinonia_breakfasts WHERE id = $1`,
+      [id.toLowerCase()],
+      { retryRead: true },
+    );
+    return res.rows?.[0] as DbBreakfastRow | undefined;
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === '42P01') return undefined;
+    throw error;
+  }
+}
+
+export async function listPublishedBreakfasts(pool: Database, baseUrl: string): Promise<BreakfastItem[]> {
+  const rows = await queryAllDbBreakfastRows(pool);
+  return rows.filter(isRowVisibleToMobile).map(row => dbRowToBreakfastItem(row, baseUrl));
+}
+
+export async function findFeaturedMobileBreakfast(pool: Database, baseUrl: string): Promise<BreakfastItem | undefined> {
+  const items = await listPublishedBreakfasts(pool, baseUrl);
+  const today = new Intl.DateTimeFormat('sv-SE', { timeZone: DOUALA_TZ }).format(new Date());
+  const todaysItems = items.filter(item => item.publishedOn === today);
+  return todaysItems.find(item => item.videoUrl) ?? todaysItems[0] ?? items.find(item => item.videoUrl) ?? items[0];
+}
+
+export async function listAdminBreakfasts(pool: Database, baseUrl: string, r2: R2Storage | null): Promise<AdminBreakfastRecord[]> {
+  const rows = await queryAllDbBreakfastRows(pool);
+  return rows.map(row => dbRowToAdminRecord(row, baseUrl, r2));
+}
+
+export async function allocateBreakfastId(pool: Database, title: string, requestedId?: string): Promise<string> {
+  if (requestedId) {
+    const clean = requestedId.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (clean.length >= 2) {
+      const existing = await queryDbBreakfastById(pool, clean);
+      if (!existing) return clean;
+    }
+  }
+  const base = slugifyBreakfastTitle(title);
+  const existing = await queryDbBreakfastById(pool, base);
+  if (!existing) return base;
+  return `${base}-${randomBytes(3).toString('hex')}`;
+}
+
+export async function insertBreakfast(
+  pool: Database,
+  input: BreakfastWriteInput,
+  adminUserId: string,
+  media: MediaKeysPatch = {},
+): Promise<DbBreakfastRow> {
+  const id = await allocateBreakfastId(pool, input.title, input.id);
+  const res = await pool.query(
+    `INSERT INTO koinonia_breakfasts (
+      id, title, summary, body, prayer, author, scripture_ref, scripture_text, tags,
+      format, status, published_on, publish_time, duration_seconds, created_by, updated_by,
+      video_key, audio_key, pdf_key, thumbnail_key, cover_key, video_size_bytes, video_original_bytes
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15,
+      $16, $17, $18, $19, $20, $21, $22)
+    RETURNING ${COLUMNS}`,
+    [
+      id,
+      input.title.trim(),
+      (input.summary ?? '').trim(),
+      input.text ?? '',
+      (input.prayer ?? '').trim(),
+      (input.author ?? 'Koinonia').trim() || 'Koinonia',
+      (input.scriptureRef ?? '').trim(),
+      (input.scriptureText ?? '').trim(),
+      input.tags ?? [],
+      input.format,
+      input.status,
+      input.publishedOn || null,
+      input.publishTime ?? '06:00',
+      Math.max(0, Math.round(media.durationSeconds ?? input.durationSeconds ?? 0)),
+      adminUserId,
+      media.videoKey ?? null, media.audioKey ?? null, media.pdfKey ?? null, media.thumbnailKey ?? null, media.coverKey ?? null,
+      media.videoSizeBytes ?? 0, media.videoOriginalBytes ?? 0,
+    ],
+  );
+  return res.rows[0] as DbBreakfastRow;
+}
+
+export async function updateBreakfast(
+  pool: Database,
+  current: DbBreakfastRow,
+  input: Partial<BreakfastWriteInput>,
+  adminUserId: string,
+  media: MediaKeysPatch = {},
+): Promise<DbBreakfastRow | undefined> {
+  const res = await pool.query(
+    `UPDATE koinonia_breakfasts SET
+      title = $2,
+      summary = $3,
+      body = $4,
+      prayer = $5,
+      author = $6,
+      scripture_ref = $7,
+      scripture_text = $8,
+      tags = $9,
+      format = $10,
+      status = $11,
+      published_on = $12,
+      publish_time = $13,
+      duration_seconds = $14,
+      updated_by = $15,
+      video_key = $16, audio_key = $17, pdf_key = $18, thumbnail_key = $19, cover_key = $20,
+      video_size_bytes = $21, video_original_bytes = $22,
+      updated_at = now()
+    WHERE id = $1 AND updated_at = $23
+    RETURNING ${COLUMNS}`,
+    [
+      current.id,
+      input.title !== undefined ? input.title.trim() : current.title,
+      input.summary !== undefined ? input.summary.trim() : current.summary,
+      input.text !== undefined ? input.text : current.body,
+      input.prayer !== undefined ? input.prayer.trim() : current.prayer,
+      input.author !== undefined ? (input.author.trim() || 'Koinonia') : current.author,
+      input.scriptureRef !== undefined ? input.scriptureRef.trim() : current.scripture_ref,
+      input.scriptureText !== undefined ? input.scriptureText.trim() : current.scripture_text,
+      input.tags !== undefined ? input.tags : current.tags,
+      input.format !== undefined ? input.format : current.format,
+      input.status !== undefined ? input.status : current.status,
+      input.publishedOn !== undefined ? (input.publishedOn || null) : current.published_on,
+      input.publishTime !== undefined ? input.publishTime : current.publish_time,
+      media.durationSeconds ?? input.durationSeconds ?? current.duration_seconds,
+      adminUserId,
+      media.videoKey === undefined ? current.video_key : media.videoKey,
+      media.audioKey === undefined ? current.audio_key : media.audioKey,
+      media.pdfKey === undefined ? current.pdf_key : media.pdfKey,
+      media.thumbnailKey === undefined ? current.thumbnail_key : media.thumbnailKey,
+      media.coverKey === undefined ? current.cover_key : media.coverKey,
+      media.videoSizeBytes ?? current.video_size_bytes,
+      media.videoOriginalBytes ?? current.video_original_bytes,
+      current.revision ?? current.updated_at,
+    ],
+  );
+  return res.rows[0] as DbBreakfastRow | undefined;
+}
+
+export type MediaKeysPatch = {
+  videoKey?: string | null;
+  audioKey?: string | null;
+  pdfKey?: string | null;
+  thumbnailKey?: string | null;
+  coverKey?: string | null;
+  durationSeconds?: number;
+  videoSizeBytes?: number;
+  videoOriginalBytes?: number;
+};
+
+export async function deleteBreakfast(pool: Database, row: DbBreakfastRow): Promise<boolean> {
+  const result = await pool.query(
+    'DELETE FROM koinonia_breakfasts WHERE id = $1 AND updated_at = $2',
+    [row.id, row.revision ?? row.updated_at],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
