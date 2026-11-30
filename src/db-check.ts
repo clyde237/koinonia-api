@@ -1,5 +1,6 @@
 import { readConfig } from './config.js';
 import { createDatabase } from './db.js';
+import { networkFailureCode } from './service-errors.js';
 const config = readConfig();
 const pool = createDatabase(config, true);
 try {
@@ -8,5 +9,7 @@ try {
   console.log('Connexion réussie. Base :', result.rows[0].name);
   console.log('Tables :', tables.rows.map(row => row.tablename).join(', ') || '(aucune)');
 } catch (error) {
-  console.error('Connexion PostgreSQL indisponible.', error instanceof Error ? error.name : 'Erreur'); process.exitCode = 1;
+  console.error('Connexion PostgreSQL indisponible.', {
+    type: error instanceof Error ? error.name : 'Erreur', networkCode: networkFailureCode(error),
+  }); process.exitCode = 1;
 }

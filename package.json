@@ -12,23 +12,32 @@
     "build": "npm run db:bible && tsc",
     "typecheck": "tsc --noEmit",
     "db:check": "node --import tsx src/db-check.ts",
+    "media:breakfasts": "node --import tsx scripts/import-breakfast-videos.ts",
+    "media:compress": "node --import tsx scripts/compress-video.ts",
     "db:bible": "node --import tsx scripts/build-bible-db.ts",
     "db:migrate": "node --import tsx src/migrate.ts",
     "cron:daily-verse": "node --import tsx scripts/cron-daily-verse.ts",
     "pretest": "npm run db:bible",
     "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts",
-    "test:integration": "RUN_DATABASE_TESTS=1 node --import tsx --test --test-concurrency=1 tests/*.integration.test.ts"
+    "test:integration": "RUN_DATABASE_TESTS=1 node --import tsx --test --test-concurrency=1 tests/*.integration.test.ts",
+    "admin:bootstrap": "node --import tsx src/admin-bootstrap.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1178.0",
+    "@aws-sdk/s3-request-presigner": "^3.1178.0",
+    "@better-auth/drizzle-adapter": "^1.7.25",
     "@hono/node-server": "^2.1.9",
     "@neondatabase/serverless": "^1.2.1",
+    "better-auth": "^1.7.25",
     "dotenv": "^17.2.3",
+    "drizzle-orm": "^0.45.4",
     "hono": "^4.10.0",
     "jose": "^6.2.17",
     "zod": "^4.1.12"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "my-bad": "^1.3.1",
     "tsx": "^4.20.6",
     "typescript": "~6.0.3"
   }

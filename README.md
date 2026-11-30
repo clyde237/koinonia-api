@@ -86,3 +86,58 @@ Le test d’intégration contacte réellement la branche de développement. Il u
 Les contrôles TypeScript du mobile et de l’API, la compilation de l’API et l’export Android ont réussi. Les tests unitaires passent. Sur les services réels de la branche dev, l’inscription, la reconnexion, la déconnexion, la validation JWT/JWKS, le refus d’un mauvais mot de passe, le changement de mot de passe, la sauvegarde/relecture du profil et le cycle d’une photo privée ont été vérifiés. Les points d’entrée de vérification et de récupération refusent un code OTP invalide.
 
 La réception d’un vrai e-mail et le parcours complet dans Expo Go sur le téléphone ne sont pas vérifiés depuis cet environnement. Démarrer l’API sur le PC et tester l’application avec une adresse e-mail qui vous appartient.
+
+### Médias des Breakfasts
+
+Le catalogue public de l’application expose les Breakfasts publiés dans
+l’administration et les publications programmées dont la date est échue.
+Importer un fichier dans la médiathèque le rend disponible pour les éditeurs.
+Il apparaît dans l’application une fois associé à un Breakfast publié.
+
+Renseignez les variables `R2_*` du fichier `.env.example` et installez FFmpeg
+et FFprobe sur le serveur de l’API. Dans l’éditeur, choisissez une vidéo, une
+couverture de lecture ou un PDF depuis la médiathèque. Les nouveaux fichiers
+importés depuis l’ordinateur sont enregistrés dans R2. Une vidéo déjà stockée
+en MP4 est réutilisée. Une miniature manquante est extraite de la vidéo et
+partagée entre les Breakfasts qui l’utilisent.
+
+La couverture de lecture et la miniature vidéo sont deux fichiers distincts.
+Les PDF associés sont servis dans leur version originale. En l’absence de PDF
+associé, l’API peut générer le document à partir du texte de la méditation.
+
+La commande `npm run media:breakfasts -- /chemin/vers/videos` reste disponible
+pour préparer localement les anciens médias avec FFmpeg et Poppler. Les fichiers
+créés sous `DATA_DIR` ne constituent pas des publications.
+
+## Administration web indépendante
+
+L’application mobile conserve son fournisseur Neon Auth existant. L’administration utilise une instance Better Auth propre dans la même API, avec les tables `koinonia_admin_auth_*`, un secret distinct et des cookies `koinonia-admin-v2` limités à `/api/admin`. La même adresse e-mail peut appartenir aux deux espaces avec des mots de passe différents. Une déconnexion ou un changement de mot de passe admin ne concerne que les sessions administratives.
+
+Configurer `ADMIN_AUTH_SECRET` avec une valeur aléatoire d’au moins 32 caractères (`openssl rand -hex 32`), puis :
+
+```bash
+npm run db:migrate
+npm run admin:bootstrap -- responsable@example.com
+```
+
+La migration `003_admin_auth` ajoute les tables administratives sans modifier les utilisateurs, mots de passe ou sessions de Neon Auth. L’ancien rattachement dans `koinonia_admins` ne donne plus accès à l’admin. La commande crée le responsable indépendant et conserve ses identifiants temporaires dans `.data/first-admin-independent.json`, fichier privé ignoré par Git. Transmettre le mot de passe au responsable et supprimer ce fichier après son remplacement obligatoire.
+
+Lancer `../koinonia-admin` sur http://localhost:5173 et autoriser cette origine dans `TRUSTED_ORIGINS`. En production, servir en HTTPS et faire suivre `/api` par le reverse proxy de l’origine admin. La session HttpOnly est vérifiée avant chaque opération ; aucun JWT mobile n’est accepté pour l’administration.
+
+| Route | Contrôle |
+| --- | --- |
+| `/api/admin/auth/sign-in/email`, `get-session`, `sign-out` | Session Better Auth administrative indépendante |
+| `/api/admin/auth/change-password` | Session active, ancien mot de passe valide, nouveau différent et au moins 12 caractères |
+| `GET /api/admin/me` | Session admin et compte actif |
+| `GET /api/admin/users` | Mot de passe initial remplacé et permission `admins:manage` |
+| `POST /api/admin/users` | Même contrôle ; création d’un administrateur ou éditeur avec un mot de passe temporaire |
+
+Les autres endpoints Better Auth, y compris l’inscription et les endpoints du plugin admin, ne sont pas exposés publiquement. Les appels POST vérifient l’origine et le format JSON. Les rôles et mots de passe sont stockés dans des tables différentes ; les permissions éditoriales restent à appliquer aux prochains endpoints métier.
+
+### Erreurs réseau et rapports de développement
+
+Les erreurs de connexion Neon sont reconnues dans `sourceError.cause`, notamment `ETIMEDOUT` et `ENETUNREACH`. L’API laisse au moins 1,5 seconde à Node pour chaque tentative de connexion IPv4/IPv6. La lecture des droits administratifs peut être rejouée une fois après une erreur réseau. Les écritures et transactions ne sont jamais répétées automatiquement.
+
+Les interruptions de base ou du fournisseur d’identité renvoient un statut 503 et un code `DATABASE_UNAVAILABLE` ou `AUTH_UNAVAILABLE`. Les journaux structurés précisent la route et le code réseau sans mot de passe ni chaîne PostgreSQL. `npm run db:check` permet de tester l’accès à la base.
+
+En `NODE_ENV=development`, `my-bad` ajoute dans le terminal un rapport avec les emplacements du code et les causes. Les erreurs sont nettoyées avant transmission au générateur de rapport : aucun corps de requête, cookie, mot de passe ni message brut de connexion n’y est joint. Ces rapports ne sont pas renvoyés au navigateur et ne sont pas générés en production.
