@@ -3,14 +3,16 @@ import { createApp } from './app.js';
 import { createIdentityVerifier } from './identity.js';
 import { readConfig } from './config.js';
 import { createDatabase } from './db.js';
+import { createR2Storage } from './r2.js';
 import { startBreakfastPublishScheduler, startDailyVerseScheduler } from './cron.js';
 import { startBreakfastNotificationWorker } from './breakfast-notifications.js';
 
 const config = readConfig();
 const pool = createDatabase(config);
-const app = createApp({ config, pool, verifyIdentity: createIdentityVerifier(config) });
+const r2 = createR2Storage(config);
+const app = createApp({ config, pool, verifyIdentity: createIdentityVerifier(config), r2 });
 const dailyVerseScheduler = startDailyVerseScheduler();
-const breakfastPublishScheduler = startBreakfastPublishScheduler(pool);
+const breakfastPublishScheduler = startBreakfastPublishScheduler(pool, { config, r2 });
 const breakfastNotifications = startBreakfastNotificationWorker(pool, config.EXPO_PUSH_ACCESS_TOKEN);
 const server = serve({ fetch: app.fetch, hostname: config.HOST, port: config.PORT }, () => {
   console.log(`API Koinonia prête sur le port ${config.PORT}. Identité : Neon Auth.`);

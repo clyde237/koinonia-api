@@ -7,13 +7,15 @@ import { type Admin, adminInput, adminPermissions, findAdmin, newPasswordInput, 
 import { adminBreakfastRoutes } from './breakfast-routes.js';
 import { adminCommunitiesRoutes, adminMembershipsRoutes, adminMembersRoutes } from './admin-community-routes.js';
 import { adminEventsRoutes } from './admin-events-routes.js';
+import { adminFacebookRoutes } from './admin-facebook-routes.js';
 import { createR2Storage, type R2Storage } from './r2.js';
 import { adminMediaRoutes } from './media-routes.js';
+import type { ZernioSdkLike } from './zernio.js';
 
-type Services = { config: Config; pool: Database; auth?: AdminAuth; r2?: R2Storage | null };
+type Services = { config: Config; pool: Database; auth?: AdminAuth; r2?: R2Storage | null; zernioClient?: ZernioSdkLike | null };
 type Context = { Variables: { admin: Admin } };
 
-export function adminRoutes({ config, pool, auth, r2 }: Services) {
+export function adminRoutes({ config, pool, auth, r2, zernioClient }: Services) {
   const router = new Hono<Context>();
   router.use('*', async (c, next) => {
     c.header('Cache-Control', 'no-store');
@@ -123,7 +125,8 @@ export function adminRoutes({ config, pool, auth, r2 }: Services) {
   });
   const storage = r2 === undefined ? createR2Storage(config) : r2;
   router.route('/media', adminMediaRoutes(storage));
-  router.route('/breakfasts', adminBreakfastRoutes({ config, pool, r2: storage }));
+  router.route('/breakfasts', adminBreakfastRoutes({ config, pool, r2: storage, zernioClient }));
+  router.route('/facebook', adminFacebookRoutes({ config, pool, r2: storage, zernioClient }));
   router.route('/communities', adminCommunitiesRoutes({ pool, r2: storage }));
   router.route('/memberships', adminMembershipsRoutes({ pool }));
   router.route('/members', adminMembersRoutes({ pool }));

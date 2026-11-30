@@ -16,7 +16,9 @@ import type { createIdentityVerifier } from './identity.js';
 import { getProfile, profileSchema, saveProfile } from './profile.js';
 import { getBibleBooks, getBibleChapter, searchBible, getDailyVerse } from './bible.js';
 import { generateBreakfastPdfBuffer } from './breakfasts.js';
-import { dbRowToBreakfastItem, findFeaturedMobileBreakfast, findNextScheduledPublishAt, isRowVisibleToMobile, listPublishedBreakfasts, queryDbBreakfastById } from './breakfasts-repository.js';
+import { dbRowToBreakfastItem, findFeaturedMobileBreakfast, findNextScheduledPublishAt, isRowVisibleToMobile, listPublishedBreakfasts, queryDbBreakfastById, registerBreakfastPromotionListener } from './breakfasts-repository.js';
+import { publishBreakfastToFacebook } from './facebook-repository.js';
+import type { ZernioSdkLike } from './zernio.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
 import { mobileCommunityRoutes } from './community-routes.js';
 import { mobileEventRoutes } from './event-routes.js';
@@ -24,10 +26,18 @@ import { MEDIA_FILE_LIMIT } from './media-library.js';
 import { createR2Storage, type R2Storage } from './r2.js';
 
 type Context = { Variables: { userId: string } };
-type Services = { config: Config; pool: Database; verifyIdentity: ReturnType<typeof createIdentityVerifier>; adminAuth?: AdminAuth; r2?: R2Storage | null };
+type Services = { config: Config; pool: Database; verifyIdentity: ReturnType<typeof createIdentityVerifier>; adminAuth?: AdminAuth; r2?: R2Storage | null; zernioClient?: ZernioSdkLike | null };
 
-export function createApp({ config, pool, verifyIdentity, adminAuth, r2 }: Services) {
+export function createApp({ config, pool, verifyIdentity, adminAuth, r2, zernioClient }: Services) {
   const storage = r2 !== undefined ? r2 : createR2Storage(config);
+  if (config.ZERNIO_API_KEY || zernioClient) {
+    registerBreakfastPromotionListener(async (rows, sourcePool) => {
+      if (sourcePool !== pool) return;
+      await Promise.allSettled(
+        rows.map(row => publishBreakfastToFacebook({ pool, config, r2: storage, row, zernioClient })),
+      );
+    });
+  }
   const app = new Hono<Context>();
   app.use('*', secureHeaders());
   app.use('/api/*', cors({
@@ -147,7 +157,7 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2 }: Servi
 
   app.route('/api/communities', mobileCommunityRoutes({ config, pool, verifyIdentity, r2: storage }));
   app.route('/api/events', mobileEventRoutes({ pool, r2: storage }));
-  app.route('/api/admin', adminRoutes({ config, pool, r2: storage, auth: adminAuth ?? (config.ADMIN_AUTH_SECRET ? createAdminAuth(config) : undefined) }));
+  app.route('/api/admin', adminRoutes({ config, pool, r2: storage, zernioClient, auth: adminAuth ?? (config.ADMIN_AUTH_SECRET ? createAdminAuth(config) : undefined) }));
 
   app.use('/api/me/*', async (c, next) => {
     c.header('Cache-Control', 'no-store');
