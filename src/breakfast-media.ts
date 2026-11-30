@@ -2,7 +2,7 @@ import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { breakfastMediaKey, type R2Storage } from './r2.js';
-import { ensureVideoPoster } from './media-library.js';
+import { classifyMedia, ensureVideoPoster } from './media-library.js';
 
 const media = {
   video: { file: 'video.mp4', contentType: 'video/mp4', extension: 'mp4' },
@@ -55,10 +55,11 @@ export async function serveBreakfastMedia(
     }
     if (meta) {
       const { extension, contentType } = media[type];
+      const resolvedContentType = meta.contentType || classifyMedia(key)?.mime || contentType;
       if (request.method === 'HEAD') {
         const headers = new Headers({
           'Accept-Ranges': 'bytes',
-          'Content-Type': meta.contentType || contentType,
+          'Content-Type': resolvedContentType,
           'Content-Disposition': `${attachment ? 'attachment' : 'inline'}; filename="koinonia-breakfast-${id}.${extension}"`,
           ...(meta.size > 0 ? { 'Content-Length': String(meta.size) } : {}),
         });
@@ -66,6 +67,7 @@ export async function serveBreakfastMedia(
       }
       const signedUrl = await options.r2.getSignedMediaUrl(key, {
         ...(attachment ? { filename: `koinonia-breakfast-${id}.${extension}`, attachment } : {}),
+        contentType: resolvedContentType,
         expiresIn: options.private ? 900 : 3600,
         private: options.private,
       });

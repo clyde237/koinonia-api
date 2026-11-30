@@ -16,7 +16,7 @@ import type { createIdentityVerifier } from './identity.js';
 import { getProfile, profileSchema, saveProfile } from './profile.js';
 import { getBibleBooks, getBibleChapter, searchBible, getDailyVerse } from './bible.js';
 import { generateBreakfastPdfBuffer } from './breakfasts.js';
-import { dbRowToBreakfastItem, findFeaturedMobileBreakfast, isRowVisibleToMobile, listPublishedBreakfasts, queryDbBreakfastById } from './breakfasts-repository.js';
+import { dbRowToBreakfastItem, findFeaturedMobileBreakfast, findNextScheduledPublishAt, isRowVisibleToMobile, listPublishedBreakfasts, queryDbBreakfastById } from './breakfasts-repository.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
 import { mobileCommunityRoutes } from './community-routes.js';
 import { mobileEventRoutes } from './event-routes.js';
@@ -34,7 +34,7 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2 }: Servi
     origin: origin => config.origins.includes(origin) ? origin : '', credentials: true,
     allowHeaders: ['Content-Type', 'X-Koinonia-Client', 'Authorization', 'Range'],
     allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    exposeHeaders: ['Accept-Ranges', 'Content-Range', 'Content-Disposition'],
+    exposeHeaders: ['Accept-Ranges', 'Content-Range', 'Content-Disposition', 'X-Next-Breakfast-At'],
   }));
   // Les téléversements vidéo admin passent par compression FFmpeg avant R2 (limite 500 Mo) ; les autres routes restent à 3 Mo.
   const defaultLimit = bodyLimit({ maxSize: 3 * 1024 * 1024, onError: c => c.json({ error: 'Le fichier est trop volumineux.' }, 413) });
@@ -79,13 +79,22 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2 }: Servi
   // Les clients mobiles utilisent l'hôte qu'ils ont réellement contacté en développement.
   const breakfastBaseUrl = (requestUrl: string) => config.NODE_ENV === 'development'
     ? new URL(requestUrl).origin : config.API_URL;
+  const attachNextSchedule = async (header: (name: string, value: string) => void) => {
+    const nextAt = await findNextScheduledPublishAt(pool);
+    if (nextAt) header('X-Next-Breakfast-At', nextAt);
+  };
 
-  // La visibilité d’une publication peut changer après chaque action éditoriale.
+  // La visibilité d’une publication peut changer après chaque action éditoriale ou échéance programmée.
   app.use('/api/breakfasts', async (c, next) => { c.header('Cache-Control', 'no-store'); await next(); });
   app.use('/api/breakfasts/*', async (c, next) => { c.header('Cache-Control', 'no-store'); await next(); });
-  app.get('/api/breakfasts', async c => c.json(await listPublishedBreakfasts(pool, breakfastBaseUrl(c.req.url))));
+  app.get('/api/breakfasts', async c => {
+    const items = await listPublishedBreakfasts(pool, breakfastBaseUrl(c.req.url));
+    await attachNextSchedule(c.header.bind(c));
+    return c.json(items);
+  });
   app.get('/api/breakfasts/today', async c => {
     const today = await findFeaturedMobileBreakfast(pool, breakfastBaseUrl(c.req.url));
+    await attachNextSchedule(c.header.bind(c));
     if (!today) return c.json({ error: 'Aucun Breakfast publié pour le moment.' }, 404);
     return c.json(today);
   });

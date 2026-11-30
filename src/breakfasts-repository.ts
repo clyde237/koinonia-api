@@ -177,6 +177,8 @@ export function dbRowToBreakfastItem(row: DbBreakfastRow, baseUrl: string): Brea
     prayer: row.prayer,
     videoDurationSeconds: durationSeconds,
     publishedOn,
+    publishTime: row.publish_time || '06:00',
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
     ...(row.cover_key ? { coverUrl: `${url}/media/cover?v=${version}` } : {}),
     ...((row.thumbnail_key || row.video_key) ? { thumbnailUrl: `${url}/media/thumbnail?v=${version}` } : {}),
     ...(row.video_key ? { videoUrl: `${url}/media/video` } : {}),
@@ -246,22 +248,47 @@ export async function promoteDueScheduledBreakfasts(pool: unknown): Promise<DbBr
   }
 }
 
+function rowTimestampMs(value: string | Date | undefined): number {
+  if (!value) return 0;
+  const ms = value instanceof Date ? value.getTime() : Date.parse(String(value));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function compareBreakfastRowsNewestFirst(a: DbBreakfastRow, b: DbBreakfastRow): number {
+  const dateA = toIsoDate(a.published_on) ?? toIsoDate(a.created_at) ?? '';
+  const dateB = toIsoDate(b.published_on) ?? toIsoDate(b.created_at) ?? '';
+  if (dateA !== dateB) return dateB.localeCompare(dateA);
+
+  const timeA = /^([01]\d|2[0-3]):[0-5]\d$/.test(a.publish_time) ? a.publish_time : '06:00';
+  const timeB = /^([01]\d|2[0-3]):[0-5]\d$/.test(b.publish_time) ? b.publish_time : '06:00';
+  if (timeA !== timeB) return timeB.localeCompare(timeA);
+
+  const updatedDiff = rowTimestampMs(b.updated_at) - rowTimestampMs(a.updated_at);
+  if (updatedDiff !== 0) return updatedDiff;
+
+  return rowTimestampMs(b.created_at) - rowTimestampMs(a.created_at);
+}
+
 export async function queryAllDbBreakfastRows(pool: unknown): Promise<DbBreakfastRow[]> {
   if (!hasQueryPool(pool)) return [];
   try {
     const res = await pool.query(
-      `SELECT ${COLUMNS} FROM koinonia_breakfasts ORDER BY published_on DESC NULLS LAST, publish_time DESC, created_at DESC`,
+      `SELECT ${COLUMNS} FROM koinonia_breakfasts
+       ORDER BY published_on DESC NULLS LAST,
+                COALESCE(NULLIF(publish_time, ''), '06:00') DESC,
+                updated_at DESC,
+                created_at DESC`,
       [],
       { retryRead: true },
     );
     const rows = (res.rows ?? []) as DbBreakfastRow[];
     if (!rows.some(row => row.status === 'scheduled' && isScheduledDue(toIsoDate(row.published_on), row.publish_time))) {
-      return rows;
+      return [...rows].sort(compareBreakfastRowsNewestFirst);
     }
     const promoted = await promoteDueScheduledBreakfasts(pool);
-    if (!promoted.length) return rows;
+    if (!promoted.length) return [...rows].sort(compareBreakfastRowsNewestFirst);
     const byId = new Map(promoted.map(row => [row.id, row]));
-    return rows.map(row => byId.get(row.id) ?? row);
+    return rows.map(row => byId.get(row.id) ?? row).sort(compareBreakfastRowsNewestFirst);
   } catch (error) {
     const code = (error as { code?: string })?.code;
     // Table non encore migrée dans un environnement vierge : ne pas bloquer le catalogue seed.
@@ -325,7 +352,7 @@ export async function findFeaturedMobileBreakfast(pool: Database, baseUrl: strin
   const items = await listPublishedBreakfasts(pool, baseUrl);
   const today = doualaTodayIso();
   const todaysItems = items.filter(item => item.publishedOn === today);
-  return todaysItems.find(item => item.videoUrl) ?? todaysItems[0] ?? items.find(item => item.videoUrl) ?? items[0];
+  return todaysItems[0] ?? items[0];
 }
 
 export async function listAdminBreakfasts(pool: Database, baseUrl: string, r2: R2Storage | null): Promise<AdminBreakfastRecord[]> {

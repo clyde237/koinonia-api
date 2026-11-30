@@ -30,12 +30,31 @@ function createMemoryFixture(role: 'administrator' | 'breakfast_editor' = 'admin
       if (normalized.startsWith('SELECT id AS user_id, email, name, role')) {
         return { rows: [admin], rowCount: 1 };
       }
-      if (normalized.startsWith('SELECT id, title, summary') && normalized.includes('WHERE id = $1')) {
-        const row = rows.get(String(params[0]));
-        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
-      }
       if (normalized.startsWith('SELECT id, title, summary')) {
+        if (normalized.includes('WHERE id = $1')) {
+          const row = rows.get(String(params[0]));
+          return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+        }
+        if (normalized.includes("WHERE status = 'scheduled'")) {
+          const list = [...rows.values()].filter(row => row.status === 'scheduled' && row.published_on);
+          return { rows: list, rowCount: list.length };
+        }
         return { rows: [...rows.values()], rowCount: rows.size };
+      }
+      if (normalized.startsWith("UPDATE koinonia_breakfasts SET status = 'published'")) {
+        const promoted: DbBreakfastRow[] = [];
+        const now = Date.now();
+        for (const [id, row] of rows.entries()) {
+          if (row.status !== 'scheduled' || !row.published_on) continue;
+          const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(row.publish_time) ? row.publish_time : '06:00';
+          const dueMs = Date.parse(`${String(row.published_on).slice(0, 10)}T${time}:00+01:00`);
+          if (Number.isFinite(dueMs) && dueMs <= now) {
+            const updated: DbBreakfastRow = { ...row, status: 'published', updated_at: new Date() };
+            rows.set(id, updated);
+            promoted.push(updated);
+          }
+        }
+        return { rows: promoted, rowCount: promoted.length };
       }
       if (normalized.startsWith('INSERT INTO koinonia_breakfasts') || normalized.startsWith('UPDATE koinonia_breakfasts SET title')) {
         const [
@@ -381,4 +400,109 @@ test('The media catalogue lists existing R2 media and stores library references 
   assert.equal(rows.get(item.id)?.cover_key, cover.key);
   assert.equal(rows.get(item.id)?.pdf_key, pdfKey);
   assert.equal(r2Objects.size, 4);
+});
+
+test('Scheduled Breakfasts support 1-month+ planning, reject invalid dates, and auto-publish at exact Douala time', async () => {
+  const { app, rows } = createMemoryFixture('administrator');
+  const headers = { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' };
+
+  // Date calendaire invalide (30 février) -> refusée 400
+  const invalidCalRes = await app.request('/api/admin/breakfasts', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      title: 'Date inexistante',
+      format: 'text',
+      status: 'scheduled',
+      publishedOn: '2026-02-30',
+      publishTime: '06:00',
+    }),
+  });
+  assert.equal(invalidCalRes.status, 400);
+
+  // Date passée -> refusée 400
+  const pastRes = await app.request('/api/admin/breakfasts', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      title: 'Date passée',
+      format: 'text',
+      status: 'scheduled',
+      publishedOn: '2020-01-01',
+      publishTime: '06:00',
+    }),
+  });
+  assert.equal(pastRes.status, 400);
+
+  // Programmation à +32 jours (au-delà d'un mois) à une heure précise
+  const future = new Date(Date.now() + 32 * 24 * 60 * 60 * 1000);
+  const futureDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Douala' }).format(future);
+  const schedRes = await app.request('/api/admin/breakfasts', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      title: 'Méditation dans 32 jours',
+      text: 'Un enseignement programmé un mois à l’avance.',
+      format: 'text',
+      status: 'scheduled',
+      publishedOn: futureDate,
+      publishTime: '07:30',
+    }),
+  });
+  assert.equal(schedRes.status, 201);
+  const { item: scheduledItem } = await schedRes.json();
+  assert.equal(scheduledItem.status, 'scheduled');
+  assert.equal(scheduledItem.publishedOn, futureDate);
+  assert.equal(scheduledItem.publishTime, '07:30');
+
+  // Invisible côté mobile avant l'échéance, mais annonce X-Next-Breakfast-At
+  const publicBefore = await app.request('/api/breakfasts');
+  assert.deepEqual(await publicBefore.json(), []);
+  assert.equal(
+    publicBefore.headers.get('x-next-breakfast-at'),
+    new Date(`${futureDate}T07:30:00+01:00`).toISOString(),
+  );
+  assert.equal((await app.request(`/api/breakfasts/${scheduledItem.id}`)).status, 404);
+
+  // Mise à jour partielle sans renvoyer publishedOn préserve la programmation
+  const patchRes = await app.request(`/api/admin/breakfasts/${scheduledItem.id}`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({ title: 'Méditation dans 32 jours (corrigée)' }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = await patchRes.json();
+  assert.equal(patched.item.status, 'scheduled');
+  assert.equal(patched.item.publishedOn, futureDate);
+
+  // Simulation d'échéance atteinte (heure de Douala dépassée de 1 min) -> promotion automatique en DB
+  const pastMinute = new Date(Date.now() - 60_000);
+  const doualaParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Douala',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(pastMinute);
+  const part = (t: string) => doualaParts.find(p => p.type === t)!.value;
+  const currentRow = rows.get(scheduledItem.id)!;
+  rows.set(scheduledItem.id, {
+    ...currentRow,
+    published_on: `${part('year')}-${part('month')}-${part('day')}`,
+    publish_time: `${part('hour')}:${part('minute')}`,
+  });
+
+  // L'API mobile expose désormais la publication et met à jour le statut DB à 'published'
+  const mobileAfter = await app.request('/api/breakfasts');
+  const mobileItems = await mobileAfter.json();
+  assert.equal(mobileItems.length, 1);
+  assert.equal(mobileItems[0].id, scheduledItem.id);
+  assert.equal(mobileAfter.headers.get('x-next-breakfast-at'), null);
+
+  // L'administration voit aussi le statut automatiquement passé à 'published'
+  const adminAfter = await (await app.request('/api/admin/breakfasts')).json();
+  assert.equal(adminAfter[0].status, 'published');
+  assert.equal(rows.get(scheduledItem.id)?.status, 'published');
 });

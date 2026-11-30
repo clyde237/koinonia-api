@@ -208,3 +208,71 @@ test('a published video serves its selected PDF and reading cover independently 
     assert.equal(catalogue.filter((item: { id: string }) => item.id === seed.id).length, 1);
   }
 });
+
+test('two Breakfasts published the same day feature the most recent publication (08:45 over 08:40)', async () => {
+  const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Douala' }).format(new Date());
+  const earlierVideo = rowFor('matin-0840', {
+    title: 'Publication 08h40',
+    format: 'both',
+    published_on: today,
+    publish_time: '08:40',
+    video_key: 'breakfasts/matin-0840/video.mp4',
+    created_at: `${today}T07:40:00Z`,
+    updated_at: `${today}T07:40:00Z`,
+  });
+  const laterText = rowFor('matin-0845', {
+    title: 'Publication 08h45',
+    format: 'text',
+    published_on: today,
+    publish_time: '08:45',
+    video_key: null,
+    created_at: `${today}T07:45:00Z`,
+    updated_at: `${today}T07:45:00Z`,
+  });
+
+  // Même si la base renvoie 08h40 en premier, le tri place toujours 08h45 à la une.
+  const app = createApp({
+    config: { API_URL: 'http://localhost:3000', DATA_DIR: '/tmp', origins: [] } as Parameters<typeof createApp>[0]['config'],
+    pool: catalogueDb([earlierVideo, laterText]),
+    verifyIdentity: async () => 'user_123',
+  });
+
+  const catalogue = await (await app.request('/api/breakfasts')).json() as Array<{ id: string; publishTime?: string }>;
+  assert.deepEqual(catalogue.map(item => item.id), ['matin-0845', 'matin-0840']);
+  assert.equal(catalogue[0]?.publishTime, '08:45');
+
+  const featured = await (await app.request('/api/breakfasts/today')).json() as { id: string; title: string };
+  assert.equal(featured.id, 'matin-0845');
+  assert.equal(featured.title, 'Publication 08h45');
+});
+
+test('cover image stored on R2 serves with exact image Content-Type for text and both Breakfasts', async () => {
+  const row = rowFor('lecture-png', {
+    format: 'text',
+    video_key: null,
+    cover_key: 'library/cover-matin.png',
+  });
+  const r2 = {
+    async headObject(key: string) {
+      return key === 'library/cover-matin.png' ? { size: 1234, contentType: 'image/png' } : null;
+    },
+    async getSignedMediaUrl(key: string, opts: { contentType?: string }) {
+      return `https://r2.example.invalid/${encodeURIComponent(key)}?ct=${encodeURIComponent(opts.contentType ?? '')}`;
+    },
+  } as unknown as NonNullable<Parameters<typeof createApp>[0]['r2']>;
+
+  const app = createApp({
+    config: { API_URL: 'http://localhost:3000', DATA_DIR: '/tmp', origins: [] } as Parameters<typeof createApp>[0]['config'],
+    pool: catalogueDb([row]),
+    verifyIdentity: async () => 'user_123',
+    r2,
+  });
+
+  const headRes = await app.request('/api/breakfasts/lecture-png/media/cover', { method: 'HEAD' });
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get('content-type'), 'image/png');
+
+  const getRes = await app.request('/api/breakfasts/lecture-png/media/cover');
+  assert.equal(getRes.status, 302);
+  assert.match(getRes.headers.get('location') ?? '', /ct=image%2Fpng/);
+});
