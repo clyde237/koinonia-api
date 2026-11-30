@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createIdentityVerifier } from '../src/identity.js';
 import { readConfig } from '../src/config.js';
+import { ServiceUnavailableError } from '../src/service-errors.js';
 import { profileSchema } from '../src/profile.js';
 
 const config = readConfig({ NODE_ENV: 'test', API_URL: 'http://localhost:3000', NEON_AUTH_URL: 'https://identity.example/auth', NEON_AUTH_JWKS_URL: 'https://identity.example/auth/jwks', DATABASE_URL: 'postgresql://unused', DIRECT_DATABASE_URL: 'postgresql://unused' });
@@ -23,4 +24,12 @@ test('le profil ne permet pas de modifier l’identité ni un rôle', () => {
   assert.equal(profileSchema.safeParse(base).success, true);
   assert.equal(profileSchema.safeParse({ ...base, userId: 'another-member', role: 'admin' }).success, false);
   assert.equal(profileSchema.safeParse({ ...base, onboardingStep: 99 }).success, false);
+});
+
+
+test('un délai de récupération des clés est une indisponibilité, pas une session invalide', async () => {
+  const unavailable = createIdentityVerifier(config, async () => {
+    throw Object.assign(new Error('JWKS request timed out'), { code: 'ERR_JWKS_TIMEOUT' });
+  });
+  await assert.rejects(unavailable(await signed()), error => error instanceof ServiceUnavailableError && error.code === 'AUTH_UNAVAILABLE');
 });
