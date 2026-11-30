@@ -1,7 +1,11 @@
 import { getDailyVerse, type DailyVerseRecord } from './bible.js';
+import type { Config } from './config.js';
 import type { Database } from './db.js';
 import { findNextScheduledPublishAt, promoteDueScheduledBreakfasts } from './breakfasts-repository.js';
 import { wakeBreakfastNotifications } from './breakfast-notifications.js';
+import { publishBreakfastToFacebook } from './facebook-repository.js';
+import type { R2Storage } from './r2.js';
+import type { ZernioSdkLike } from './zernio.js';
 
 export interface CronDailyVerseOptions {
   date?: string;
@@ -103,44 +107,73 @@ export function notifyBreakfastScheduleChanged(): void {
  * Publie automatiquement les Breakfasts programmés dès que la date et l'heure
  * (fuseau Africa/Douala, UTC+1) sont atteintes, même pour des échéances à 1 mois ou plus.
  */
-export function startBreakfastPublishScheduler(pool: Database): { stop: () => void; refresh: () => void } {
+export function startBreakfastPublishScheduler(
+  pool: Database,
+  options?: {
+    config?: Pick<Config, 'DATA_DIR' | 'ZERNIO_API_KEY' | 'ZERNIO_FACEBOOK_ACCOUNT_ID' | 'ZERNIO_FACEBOOK_PAGE_ID'>;
+    r2?: R2Storage | null;
+    zernioClient?: ZernioSdkLike | null;
+  },
+): { stop: () => void; refresh: () => void; runNow: () => Promise<void> } {
   let timer: NodeJS.Timeout | null = null;
   let active = true;
-  let running = false;
   let dirty = false;
+  let inFlight: Promise<void> | null = null;
 
-  const arm = async () => {
-    if (!active || running) {
-      if (running) dirty = true;
-      return;
-    }
-    running = true;
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    try {
-      const promoted = await promoteDueScheduledBreakfasts(pool);
-      for (const row of promoted) {
-        console.log(`[CRON-BREAKFAST] Publication automatique : ${row.id} (${row.title})`);
-      }
-      const nextIso = await findNextScheduledPublishAt(pool);
-      if (active) {
-        const delay = nextIso
-          ? Math.min(Math.max(Date.parse(nextIso) - Date.now() + 250, 1000), MAX_TIMER_MS)
-          : MAX_TIMER_MS;
-        timer = setTimeout(() => { void arm(); }, delay);
-      }
-    } catch (err) {
-      console.error('[CRON-BREAKFAST] Erreur lors de la publication programmée :', err);
-      if (active) timer = setTimeout(() => { void arm(); }, 60_000);
-    } finally {
-      running = false;
+  const arm = async (): Promise<void> => {
+    if (!active) return;
+    if (inFlight) {
+      dirty = true;
+      await inFlight;
       if (dirty && active) {
         dirty = false;
-        void arm();
+        return arm();
       }
+      return;
     }
+
+    const run = (async () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        const promoted = await promoteDueScheduledBreakfasts(pool);
+        for (const row of promoted) {
+          console.log(`[CRON-BREAKFAST] Publication automatique : ${row.id} (${row.title})`);
+        }
+        if (promoted.length && options?.config) {
+          await Promise.allSettled(
+            promoted.map(row => publishBreakfastToFacebook({
+              pool,
+              config: options.config!,
+              r2: options.r2 ?? null,
+              row,
+              zernioClient: options.zernioClient,
+            })),
+          );
+        }
+        const nextIso = await findNextScheduledPublishAt(pool);
+        if (active) {
+          const delay = nextIso
+            ? Math.min(Math.max(Date.parse(nextIso) - Date.now() + 250, 1000), MAX_TIMER_MS)
+            : MAX_TIMER_MS;
+          timer = setTimeout(() => { void arm(); }, delay);
+        }
+      } catch (err) {
+        console.error('[CRON-BREAKFAST] Erreur lors de la publication programmée :', err);
+        if (active) timer = setTimeout(() => { void arm(); }, 60_000);
+      } finally {
+        inFlight = null;
+        if (dirty && active) {
+          dirty = false;
+          void arm();
+        }
+      }
+    })();
+
+    inFlight = run;
+    return run;
   };
 
   const refresh = () => { void arm(); };
@@ -149,6 +182,7 @@ export function startBreakfastPublishScheduler(pool: Database): { stop: () => vo
 
   return {
     refresh,
+    runNow: arm,
     stop: () => {
       active = false;
       scheduleListeners.delete(refresh);

@@ -18,6 +18,9 @@ const schema = z.object({
   R2_SECRET_ACCESS_KEY: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
   R2_BUCKET_NAME: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
   R2_PUBLIC_URL: z.preprocess(emptyToUndefined, z.url().optional()),
+  ZERNIO_API_KEY: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  ZERNIO_FACEBOOK_ACCOUNT_ID: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  ZERNIO_FACEBOOK_PAGE_ID: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
 });
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env) {

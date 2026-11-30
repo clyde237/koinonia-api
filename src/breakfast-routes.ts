@@ -22,6 +22,13 @@ import { createR2Storage, R2_FREE_QUOTA_BYTES, type R2Storage } from './r2.js';
 import { importLibraryFile, InvalidMediaError, resolveMediaReferences, type MediaReferences } from './media-library.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
 import { notifyBreakfastScheduleChanged } from './cron.js';
+import {
+  getFacebookPublicationsForBreakfastIds,
+  publishBreakfastToFacebook,
+  type FacebookPublicationRecord,
+  type PublishBreakfastFacebookSummary,
+} from './facebook-repository.js';
+import type { ZernioSdkLike } from './zernio.js';
 
 type Context = { Variables: { admin: Admin } };
 
@@ -163,10 +170,15 @@ function publicationError(input: z.infer<typeof updateSchema>, patch: MediaKeysP
   return null;
 }
 
-export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; pool: Database; r2?: R2Storage | null }) {
+export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { config: Config; pool: Database; r2?: R2Storage | null; zernioClient?: ZernioSdkLike | null }) {
   const storage = r2 !== undefined ? r2 : createR2Storage(config);
   const router = new Hono<Context>();
-  const record = (row: DbBreakfastRow) => dbRowToAdminRecord(row, config.API_URL, storage);
+  const record = async (row: DbBreakfastRow, preloadedFacebook?: FacebookPublicationRecord[]) => {
+    const base = dbRowToAdminRecord(row, config.API_URL, storage);
+    const pubs = preloadedFacebook ?? (await getFacebookPublicationsForBreakfastIds(pool, [row.id])).get(row.id);
+    if (pubs?.length) base.facebookPublications = pubs;
+    return base;
+  };
   const getRow = (id: string) => queryDbBreakfastById(pool, id);
   const canEdit = (admin: Admin, row: DbBreakfastRow) => {
     const permissions = adminPermissions(admin.role);
@@ -186,7 +198,14 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
     return c.json({ configured: false, totalBytes: 0, objectCount: 0, quotaBytes: R2_FREE_QUOTA_BYTES });
   });
 
-  router.get('/', async c => c.json(await listAdminBreakfasts(pool, config.API_URL, storage)));
+  router.get('/', async c => {
+    const items = await listAdminBreakfasts(pool, config.API_URL, storage);
+    const pubMap = await getFacebookPublicationsForBreakfastIds(pool, items.map(i => i.id));
+    return c.json(items.map(item => {
+      const pubs = pubMap.get(item.id);
+      return pubs?.length ? { ...item, facebookPublications: pubs } : item;
+    }));
+  });
 
   router.get('/:id', async c => {
     const row = await getRow(c.req.param('id'));
@@ -219,7 +238,22 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
       if (issue) return c.json({ error: issue }, 400);
       const row = await insertBreakfast(pool, input, admin.user_id, patch);
       notifyBreakfastScheduleChanged();
-      return c.json({ item: await record(row), compression }, 201);
+      let facebookSummary: PublishBreakfastFacebookSummary | undefined;
+      if (row.status === 'published') {
+        facebookSummary = await publishBreakfastToFacebook({
+          pool,
+          config,
+          r2: storage,
+          row,
+          zernioClient,
+          adminUserId: admin.user_id,
+        });
+      }
+      return c.json({
+        item: await record(row, facebookSummary?.publications),
+        compression,
+        ...(facebookSummary ? { facebookSummary } : {}),
+      }, 201);
     } catch (error) {
       if (error instanceof InvalidMediaError) return c.json({ error: error.message }, 400);
       throw error;
@@ -250,7 +284,23 @@ export function adminBreakfastRoutes({ config, pool, r2 }: { config: Config; poo
       const row = await updateBreakfast(pool, current, input, admin.user_id, patch);
       if (!row) return c.json({ error: 'Le Breakfast a changé. Rechargez la page avant de réessayer.' }, 409);
       notifyBreakfastScheduleChanged();
-      return c.json({ item: await record(row), compression });
+      let facebookSummary: PublishBreakfastFacebookSummary | undefined;
+      if (row.status === 'published') {
+        facebookSummary = await publishBreakfastToFacebook({
+          pool,
+          config,
+          r2: storage,
+          row,
+          zernioClient,
+          adminUserId: admin.user_id,
+          force: false,
+        });
+      }
+      return c.json({
+        item: await record(row, facebookSummary?.publications),
+        compression,
+        ...(facebookSummary ? { facebookSummary } : {}),
+      });
     } catch (error) {
       if (error instanceof InvalidMediaError) return c.json({ error: error.message }, 400);
       throw error;

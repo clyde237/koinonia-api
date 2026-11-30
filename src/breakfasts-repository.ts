@@ -35,6 +35,15 @@ export type DbBreakfastRow = {
   revision?: string;
 };
 
+export type BreakfastFacebookPublicationSummary = {
+  id: string;
+  formatKind: 'video' | 'reading' | 'manual';
+  status: 'published' | 'scheduled' | 'failed' | 'pending';
+  platformPostUrl: string | null;
+  errorMessage: string | null;
+  publishedAt: string | null;
+};
+
 export type AdminBreakfastRecord = BreakfastItem & {
   status: BreakfastStatus;
   publishTime: string;
@@ -49,6 +58,7 @@ export type AdminBreakfastRecord = BreakfastItem & {
   storage: 'r2' | 'local';
   createdAt?: string;
   updatedAt?: string;
+  facebookPublications?: BreakfastFacebookPublicationSummary[];
 };
 
 export type BreakfastWriteInput = {
@@ -221,6 +231,15 @@ const COLUMNS = `
   video_size_bytes, video_original_bytes, created_by, updated_by, created_at, updated_at, updated_at::text AS revision
 `;
 
+const promotionListeners = new Set<(rows: DbBreakfastRow[], pool: unknown) => void | Promise<void>>();
+
+export function registerBreakfastPromotionListener(
+  listener: (rows: DbBreakfastRow[], pool: unknown) => void | Promise<void>,
+): () => void {
+  promotionListeners.add(listener);
+  return () => promotionListeners.delete(listener);
+}
+
 export async function promoteDueScheduledBreakfasts(pool: unknown): Promise<DbBreakfastRow[]> {
   if (!hasQueryPool(pool)) return [];
   try {
@@ -239,7 +258,18 @@ export async function promoteDueScheduledBreakfasts(pool: unknown): Promise<DbBr
       [],
     );
     const promoted = (res.rows ?? []) as DbBreakfastRow[];
-    if (promoted.length) wakeBreakfastNotifications();
+    if (promoted.length) {
+      wakeBreakfastNotifications();
+      for (const listener of promotionListeners) {
+        try {
+          void Promise.resolve(listener(promoted, pool)).catch(err => {
+            console.error('[BREAKFAST-PROMOTE] Erreur post-publication :', err);
+          });
+        } catch (err) {
+          console.error('[BREAKFAST-PROMOTE] Erreur post-publication :', err);
+        }
+      }
+    }
     return promoted;
   } catch (error) {
     const code = (error as { code?: string })?.code;
