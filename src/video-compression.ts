@@ -37,32 +37,44 @@ export type VideoProbeInfo = {
   hasAudio: boolean;
   width?: number;
   height?: number;
+  videoCodec?: string;
+  audioCodec?: string;
+  bitRate?: number;
 };
 
 export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
   const { stdout } = await execFileAsync('ffprobe', [
     '-v', 'error',
     '-protocol_whitelist', 'file',
-    '-show_entries', 'format=duration:stream=codec_type,width,height',
+    '-show_entries', 'format=duration,bit_rate:stream=codec_type,codec_name,width,height,bit_rate',
     '-of', 'json',
     filePath,
   ], { maxBuffer: 1024 * 1024, timeout: 30000 });
 
   const parsed = JSON.parse(stdout) as {
-    format?: { duration?: string };
-    streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
+    format?: { duration?: string; bit_rate?: string };
+    streams?: Array<{ codec_type?: string; codec_name?: string; width?: number; height?: number; bit_rate?: string }>;
   };
 
   const durationRaw = Number(parsed.format?.duration ?? 0);
   const durationSeconds = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw) : 0;
   const videoStream = parsed.streams?.find(s => s.codec_type === 'video');
-  const hasAudio = Boolean(parsed.streams?.some(s => s.codec_type === 'audio'));
+  const audioStream = parsed.streams?.find(s => s.codec_type === 'audio');
+  const hasAudio = Boolean(audioStream);
+  const formatBitRate = Number(parsed.format?.bit_rate ?? 0);
+  const videoBitRate = Number(videoStream?.bit_rate ?? 0);
+  const bitRate = Number.isFinite(formatBitRate) && formatBitRate > 0
+    ? formatBitRate
+    : (Number.isFinite(videoBitRate) && videoBitRate > 0 ? videoBitRate : undefined);
 
   return {
     durationSeconds,
     hasAudio,
     width: videoStream?.width,
     height: videoStream?.height,
+    videoCodec: videoStream?.codec_name?.toLowerCase(),
+    audioCodec: audioStream?.codec_name?.toLowerCase(),
+    bitRate,
   };
 }
 
@@ -84,6 +96,18 @@ export async function extractVideoThumbnail(inputPath: string, outputPath: strin
     }
   }
   throw new Error('Impossible d’extraire une miniature de cette vidéo.');
+}
+
+const FAST_BYPASS_MAX_BITRATE = 1_400_000;
+
+function canFastRemuxVideo(probe: VideoProbeInfo, maxWidth: number, maxHeight: number): boolean {
+  if (probe.videoCodec !== 'h264') return false;
+  if (probe.hasAudio && probe.audioCodec !== 'aac') return false;
+  if (!probe.width || !probe.height) return false;
+  const maxDim = Math.max(probe.width, probe.height);
+  const minDim = Math.min(probe.width, probe.height);
+  if (maxDim > Math.max(maxWidth, maxHeight) || minDim > Math.min(maxWidth, maxHeight)) return false;
+  return Boolean(probe.bitRate && probe.bitRate <= FAST_BYPASS_MAX_BITRATE);
 }
 
 /**
@@ -109,38 +133,9 @@ export async function compressBreakfastVideo(
 
   const encodedPath = join(outputDir, 'video-compressed.mp4');
   const finalVideoPath = join(outputDir, 'video.mp4');
-
-  // Préserve le ratio d'aspect (portrait ou paysage) tout en garantissant des dimensions paires pour libx264.
-  const scaleFilter = `scale='min(${maxWidth},iw)':'min(${maxHeight},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
-
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-hide_banner', '-loglevel', 'error', '-nostdin',
-    '-protocol_whitelist', 'file',
-    '-i', inputPath,
-    '-map', '0:V:0',
-    '-map', '0:a?',
-    '-vf', scaleFilter,
-    '-c:v', 'libx264',
-    '-preset', 'fast',
-    '-crf', String(crf),
-    '-maxrate', maxRate,
-    '-bufsize', '1800k',
-    '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac',
-    '-b:a', '96k',
-    '-ac', '2',
-    '-ar', '44100',
-    '-movflags', '+faststart',
-    encodedPath,
-  ], { maxBuffer: 4 * 1024 * 1024, timeout: 480000 });
-
-  const encodedStat = await stat(encodedPath);
   let usedOriginalRemux = false;
 
-  if (encodedStat.size >= originalBytes) {
-    // La source était déjà très compressée : on la ré-empaquette simplement avec faststart sans l'alourdir.
-    const remuxPath = join(outputDir, 'video-remux.mp4');
+  const tryFastRemux = async (targetPath: string): Promise<boolean> => {
     try {
       await execFileAsync('ffmpeg', [
         '-y',
@@ -151,31 +146,68 @@ export async function compressBreakfastVideo(
         '-map', '0:a?',
         '-c', 'copy',
         '-movflags', '+faststart',
-        remuxPath,
-      ], { maxBuffer: 4 * 1024 * 1024, timeout: 480000 });
-      const remuxStat = await stat(remuxPath);
-      if (remuxStat.size <= encodedStat.size) {
+        targetPath,
+      ], { maxBuffer: 4 * 1024 * 1024, timeout: 120000 });
+      return (await stat(targetPath)).size > 0;
+    } catch {
+      await rm(targetPath, { force: true }).catch(() => {});
+      return false;
+    }
+  };
+
+  if (canFastRemuxVideo(probe, maxWidth, maxHeight) && await tryFastRemux(finalVideoPath)) {
+    usedOriginalRemux = true;
+  } else {
+    // Préserve le ratio d'aspect (portrait ou paysage) tout en garantissant des dimensions paires pour libx264.
+    const scaleFilter = `scale='min(${maxWidth},iw)':'min(${maxHeight},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
+
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-protocol_whitelist', 'file',
+      '-i', inputPath,
+      '-map', '0:V:0',
+      '-map', '0:a?',
+      '-vf', scaleFilter,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', String(crf),
+      '-maxrate', maxRate,
+      '-bufsize', '1800k',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-b:a', '96k',
+      '-ac', '2',
+      '-ar', '44100',
+      '-movflags', '+faststart',
+      encodedPath,
+    ], { maxBuffer: 4 * 1024 * 1024, timeout: 480000 });
+
+    const encodedStat = await stat(encodedPath);
+
+    if (encodedStat.size >= originalBytes) {
+      // La source était déjà très compressée : on la ré-empaquette simplement avec faststart sans l'alourdir.
+      const remuxPath = join(outputDir, 'video-remux.mp4');
+      if (await tryFastRemux(remuxPath) && (await stat(remuxPath)).size <= encodedStat.size) {
         await copyFile(remuxPath, finalVideoPath);
         usedOriginalRemux = true;
       } else {
         await copyFile(encodedPath, finalVideoPath);
       }
-      await rm(remuxPath, { force: true });
-    } catch {
+      await rm(remuxPath, { force: true }).catch(() => {});
+    } else {
       await copyFile(encodedPath, finalVideoPath);
     }
-  } else {
-    await copyFile(encodedPath, finalVideoPath);
+    await rm(encodedPath, { force: true });
   }
-  await rm(encodedPath, { force: true });
 
   const finalStat = await stat(finalVideoPath);
   const compressedBytes = finalStat.size;
   const savedBytes = Math.max(0, originalBytes - compressedBytes);
   const savedPercent = originalBytes > 0 ? Math.round((savedBytes / originalBytes) * 100) : 0;
 
-  let audioPath: string | undefined;
-  if (extractAudio && probe.hasAudio) {
+  const extractAudioTask = async (): Promise<string | undefined> => {
+    if (!extractAudio || !probe.hasAudio) return undefined;
     const candidateAudio = join(outputDir, 'audio.mp3');
     try {
       await execFileAsync('ffmpeg', [
@@ -189,18 +221,24 @@ export async function compressBreakfastVideo(
         candidateAudio,
       ], { maxBuffer: 2 * 1024 * 1024 });
       const audioStat = await stat(candidateAudio);
-      if (audioStat.size > 0) audioPath = candidateAudio;
+      return audioStat.size > 0 ? candidateAudio : undefined;
     } catch {
-      await rm(candidateAudio, { force: true });
+      await rm(candidateAudio, { force: true }).catch(() => {});
+      return undefined;
     }
-  }
+  };
 
-  let thumbnailPath: string | undefined;
-  if (extractThumbnail) {
+  const extractThumbnailTask = async (): Promise<string | undefined> => {
+    if (!extractThumbnail) return undefined;
     const candidateThumb = join(outputDir, 'thumbnail.jpg');
     await extractVideoThumbnail(inputPath, candidateThumb, probe.durationSeconds);
-    thumbnailPath = candidateThumb;
-  }
+    return candidateThumb;
+  };
+
+  const [audioPath, thumbnailPath] = await Promise.all([
+    extractAudioTask(),
+    extractThumbnailTask(),
+  ]);
 
   return {
     videoPath: finalVideoPath,
