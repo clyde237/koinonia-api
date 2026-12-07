@@ -54,7 +54,7 @@ test('delivery sends the bundled sound and keeps Expo tickets for receipt verifi
       assert.deepEqual(body, [{
         to: token, title: 'Un nouveau Breakfast est disponible', body: 'Paix',
         data: { type: 'breakfast-published', breakfastId: 'morning' },
-        channelId: 'breakfast-publications-v1', sound: 'breakfast_generique.wav',
+        channelId: 'breakfast-publications-v2', sound: 'breakfast_generique.wav',
         priority: 'high', expiration: 2000000000,
       }]);
       return Response.json({ data: [{ status: 'ok', id: 'receipt-1' }] });
