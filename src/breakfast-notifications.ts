@@ -79,7 +79,7 @@ export async function sendBreakfastNotifications(pool: Database, accessToken?: s
       title: 'Un nouveau Breakfast est disponible',
       body: row.title,
       data: { type: 'breakfast-published', breakfastId: row.breakfast_id },
-      channelId: 'breakfast-publications-v1',
+      channelId: 'breakfast-publications-v2',
       sound: 'breakfast_generique.wav',
       priority: 'high',
       expiration: row.expires_at,
