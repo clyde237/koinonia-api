@@ -120,14 +120,18 @@ export async function importLibraryStream(
     // Le fichier principal arrive après les dérivés pour qu’une sélection ne voie jamais un import incomplet.
     const key = `${dir}/${safeName}.mp4`;
     const { thumbnail, audio } = derivativeKeys(key);
+    const derivativeUploads: Promise<unknown>[] = [];
     if (result.thumbnailPath) {
-      await storage.uploadFile(thumbnail, result.thumbnailPath, 'image/jpeg');
       uploaded.push(thumbnail);
+      derivativeUploads.push(storage.uploadFile(thumbnail, result.thumbnailPath, 'image/jpeg'));
     }
     if (result.audioPath && audio) {
-      await storage.uploadFile(audio, result.audioPath, 'audio/mpeg');
       uploaded.push(audio);
+      derivativeUploads.push(storage.uploadFile(audio, result.audioPath, 'audio/mpeg'));
     }
+    const settled = await Promise.allSettled(derivativeUploads);
+    const failed = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+    if (failed) throw failed.reason;
     const object = await storage.uploadFile(key, result.videoPath, 'video/mp4', {
       duration: String(result.durationSeconds), 'original-bytes': String(result.originalBytes),
     });

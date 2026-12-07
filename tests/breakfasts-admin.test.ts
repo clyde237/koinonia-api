@@ -198,6 +198,29 @@ test('video compression downscales 1080p high-bitrate video to 720p H.264 + extr
   assert.equal(probed.hasAudio, true);
 });
 
+test('video compression fast-remuxes already optimized 720p H.264/AAC video without full re-encoding', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'koinonia-ffmpeg-fast-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const optimizedVideo = join(dir, 'already-720p.mp4');
+  execFileSync('ffmpeg', [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'color=c=blue:size=1280x720:duration=4:rate=24',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', '500k', '-maxrate', '600k', '-bufsize', '1200k',
+    '-c:a', 'aac', '-b:a', '96k',
+    optimizedVideo,
+  ], { stdio: 'inherit' });
+
+  const outDir = join(dir, 'remuxed');
+  const result = await compressBreakfastVideo(optimizedVideo, outDir);
+
+  assert.equal(result.usedOriginalRemux, true);
+  assert.equal(result.durationSeconds, 4);
+  assert.ok(result.audioPath, 'MP3 audio track should still be extracted');
+  assert.ok(result.thumbnailPath, 'Thumbnail JPG should still be extracted');
+});
+
 test('Admin publishes a Breakfast with a shared video and deletion preserves it', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'koinonia-admin-crud-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
