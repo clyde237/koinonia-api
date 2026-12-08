@@ -204,7 +204,7 @@ export async function resolveCommunityPhotoKey(
   if (photoRef === undefined) return undefined;
   if (photoRef === null || photoRef.trim() === '') return null;
   if (!storage) {
-    throw new CommunityDomainError('Configurez Cloudflare R2 avant d’associer une photo.', 400);
+    throw new CommunityDomainError('Configurez le stockage média avant d’associer une photo.', 400);
   }
   const key = photoRef.trim();
   if (libraryItem({ key, size: 0 })?.kind !== 'image' || !(await storage.headObject(key))) {

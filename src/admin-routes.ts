@@ -125,7 +125,7 @@ export function adminRoutes({ config, pool, auth, r2, zernioClient }: Services) 
       ...(communityAssignmentPending && { communityAssignmentPending }) }, 201);
   });
   const storage = r2 === undefined ? createR2Storage(config) : r2;
-  router.route('/media', adminMediaRoutes(storage));
+  router.route('/media', adminMediaRoutes(storage, pool));
   router.route('/breakfasts', adminBreakfastRoutes({ config, pool, r2: storage, zernioClient }));
   router.route('/facebook', adminFacebookRoutes({ config, pool, r2: storage, zernioClient }));
   router.route('/communities', adminCommunitiesRoutes({ pool, r2: storage }));

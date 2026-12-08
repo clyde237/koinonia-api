@@ -100,7 +100,7 @@ export function adminFacebookRoutes(services: {
   router.put('/page', async c => {
     const client = resolveClient();
     if (!client) {
-      return c.json({ error: 'Ajoutez ZERNIO_API_KEY dans koinonia-api/.env pour configurer la page Facebook.' }, 400);
+      return c.json({ error: 'Le service de diffusion Facebook n’est pas encore configuré sur le serveur.' }, 400);
     }
     const parsed = selectPageSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
@@ -137,7 +137,7 @@ export function adminFacebookRoutes(services: {
   router.post('/posts', async c => {
     const client = resolveClient();
     if (!client) {
-      return c.json({ error: 'Ajoutez ZERNIO_API_KEY dans koinonia-api/.env avant de publier sur Facebook.' }, 400);
+      return c.json({ error: 'Le service de diffusion Facebook n’est pas encore configuré sur le serveur.' }, 400);
     }
     const parsed = publishPostSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
@@ -180,7 +180,7 @@ export function adminFacebookRoutes(services: {
     try {
       const { discovery } = await resolveConfiguredTarget(pool, config, client);
       if (!discovery.connected || !discovery.selectedAccount) {
-        return c.json({ error: 'Aucune page Facebook connectée sur votre compte Zernio.' }, 400);
+        return c.json({ error: 'Aucune page Facebook connectée sur le service de diffusion.' }, 400);
       }
       const targetPageId = input.pageId || discovery.selectedPageId;
       const outcome = await createFacebookPost(client, {
@@ -218,7 +218,7 @@ export function adminFacebookRoutes(services: {
   router.post('/breakfasts/:id/publish', async c => {
     const client = resolveClient();
     if (!client) {
-      return c.json({ error: 'Ajoutez ZERNIO_API_KEY dans koinonia-api/.env pour publier sur Facebook.' }, 400);
+      return c.json({ error: 'Le service de diffusion Facebook n’est pas encore configuré sur le serveur.' }, 400);
     }
     const row = await queryDbBreakfastById(pool, c.req.param('id'));
     if (!row) return c.json({ error: 'Breakfast introuvable.' }, 404);
@@ -258,7 +258,7 @@ export function adminFacebookRoutes(services: {
         connected: false,
         analyticsAvailable: false,
         unavailableReason: 'not_configured',
-        message: 'Ajoutez ZERNIO_API_KEY dans koinonia-api/.env pour afficher les statistiques de la page Facebook.',
+        message: 'Le service de diffusion Facebook n’est pas encore configuré sur le serveur.',
         dateRange: { from: fromDate, to: toDate },
         kpis: {
           pageViews: 0,
