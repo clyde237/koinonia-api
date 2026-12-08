@@ -5,6 +5,19 @@ import { adminPermissions, type Admin } from './admin.js';
 import type { Database } from './db.js';
 import { createMediaJob, findMediaJob, listMediaJobs, updateMediaJob } from './media-jobs.js';
 import {
+  assertFolderExists,
+  assignMediaFolder,
+  attachFolderIdsToItems,
+  createMediaFolder,
+  deleteMediaFolder,
+  listMediaFolderCatalogue,
+  MediaFolderError,
+  moveMediaItemsToFolder,
+  rememberMediaJobFolder,
+  resolveMediaJobFolder,
+  updateMediaFolder,
+} from './media-folders.js';
+import {
   classifyMedia,
   ensureVideoPoster,
   findVideoPoster,
@@ -35,13 +48,97 @@ export function adminMediaRoutes(storage: R2Storage | null, pool?: Database | nu
   router.get('/', async c => {
     const cursor = c.req.query('cursor');
     if (cursor && cursor.length > 4096) return c.json({ error: 'Page de médias invalide.' }, 400);
-    const page = await storage!.listObjects(cursor || undefined);
+    const [page, catalogue] = await Promise.all([
+      storage!.listObjects(cursor || undefined),
+      listMediaFolderCatalogue(pool),
+    ]);
     const canAccessAll = adminPermissions(c.get('admin').role).includes('breakfasts:write');
-    const items = page.items.flatMap(object => {
+    const rawItems = page.items.flatMap(object => {
       const item = libraryItem(object);
       return item && (canAccessAll || item.kind === 'image') ? [item] : [];
     });
-    return c.json({ items, nextCursor: page.nextCursor });
+    const items = attachFolderIdsToItems(rawItems, catalogue.placements);
+    return c.json({ items, folders: catalogue.folders, nextCursor: page.nextCursor });
+  });
+
+  router.post('/folders', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({
+      name: z.string(),
+      parentId: z.string().trim().min(1).max(128).nullable().optional(),
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'Paramètres de dossier invalides.' }, 400);
+    try {
+      const folder = await createMediaFolder(pool, {
+        name: parsed.data.name,
+        parentId: parsed.data.parentId ?? null,
+        createdBy: c.get('admin').user_id,
+      });
+      return c.json({ folder }, 201);
+    } catch (error) {
+      if (error instanceof MediaFolderError) return c.json({ error: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  router.patch('/folders/:id', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({
+      name: z.string().optional(),
+      parentId: z.string().trim().min(1).max(128).nullable().optional(),
+    }).refine(data => data.name !== undefined || data.parentId !== undefined, {
+      message: 'Aucune modification fournie.',
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'Paramètres de dossier invalides.' }, 400);
+    try {
+      const folder = await updateMediaFolder(pool, c.req.param('id'), parsed.data);
+      return c.json({ folder });
+    } catch (error) {
+      if (error instanceof MediaFolderError) return c.json({ error: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  router.delete('/folders/:id', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    try {
+      const result = await deleteMediaFolder(pool, c.req.param('id'));
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof MediaFolderError) return c.json({ error: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  router.post('/move', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({
+      keys: z.array(z.string().min(1).max(512)).min(1).max(500),
+      folderId: z.string().trim().min(1).max(128).nullable(),
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'Sélection ou dossier de destination invalide.' }, 400);
+    try {
+      const result = await moveMediaItemsToFolder(pool, {
+        keys: parsed.data.keys,
+        folderId: parsed.data.folderId,
+        updatedBy: c.get('admin').user_id,
+      });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof MediaFolderError) return c.json({ error: error.message }, error.status);
+      throw error;
+    }
   });
 
   router.get('/jobs', async c => {
@@ -60,8 +157,16 @@ export function adminMediaRoutes(storage: R2Storage | null, pool?: Database | nu
       filename: z.string().trim().min(1).max(240),
       kind: z.enum(['image', 'video', 'pdf', 'audio']).default('video'),
       originalBytes: z.coerce.number().int().min(0).max(600 * 1024 * 1024).optional(),
+      folderId: z.string().trim().min(1).max(128).nullable().optional(),
     }).safeParse(body);
     if (!parsed.success) return c.json({ error: 'Paramètres de tâche invalides.' }, 400);
+    let targetFolderId: string | null = null;
+    try {
+      targetFolderId = await assertFolderExists(pool, parsed.data.folderId);
+    } catch (error) {
+      if (error instanceof MediaFolderError) return c.json({ error: error.message }, error.status);
+      throw error;
+    }
     const job = await createMediaJob(pool, storage!, {
       id: randomUUID(),
       kind: parsed.data.kind,
@@ -72,6 +177,7 @@ export function adminMediaRoutes(storage: R2Storage | null, pool?: Database | nu
       originalBytes: parsed.data.originalBytes ?? 0,
       createdBy: c.get('admin').user_id,
     }, libraryItem);
+    await rememberMediaJobFolder(pool, job.id, targetFolderId);
     return c.json({ job }, 201);
   });
 
@@ -131,7 +237,11 @@ export function adminMediaRoutes(storage: R2Storage | null, pool?: Database | nu
     const rawJobId = c.req.query('jobId');
     const jobIdParsed = rawJobId ? z.string().uuid().safeParse(rawJobId) : undefined;
     if (jobIdParsed && !jobIdParsed.success) return c.json({ error: 'Identifiant de tâche invalide.' }, 400);
+    const rawFolderId = c.req.query('folderId');
+    if (rawFolderId && rawFolderId.length > 128) return c.json({ error: 'Dossier cible invalide.' }, 400);
     try {
+      const targetFolderId = await resolveMediaJobFolder(pool, jobIdParsed?.data, rawFolderId);
+      await assertFolderExists(pool, targetFolderId);
       const length = c.req.header('Content-Length');
       const declaredSize = length ? Number(length) : undefined;
       if (c.req.query('async') === '1') {
@@ -144,11 +254,18 @@ export function adminMediaRoutes(storage: R2Storage | null, pool?: Database | nu
           declaredSize,
           c.get('admin').user_id,
           jobIdParsed?.data,
+          targetFolderId,
         );
         return c.json(result, 202);
       }
-      return c.json(await importLibraryStream(storage!, filename, body, requestedKind.data, declaredSize), 201);
+      const imported = await importLibraryStream(storage!, filename, body, requestedKind.data, declaredSize);
+      if (targetFolderId) {
+        await assignMediaFolder(pool, imported.item.key, targetFolderId, c.get('admin').user_id);
+        return c.json({ ...imported, item: { ...imported.item, folderId: targetFolderId } }, 201);
+      }
+      return c.json(imported, 201);
     } catch (error) {
+      if (error instanceof MediaFolderError) return c.json({ error: error.message }, error.status);
       if (error instanceof MediaTooLargeError) return c.json({ error: error.message }, 413);
       if (error instanceof InvalidMediaError) return c.json({ error: error.message }, 400);
       throw error;
