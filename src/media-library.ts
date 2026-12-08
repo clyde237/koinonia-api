@@ -14,6 +14,7 @@ import {
   type MediaJobRecord,
 } from './media-jobs.js';
 import { compressBreakfastVideo, extractVideoThumbnail, probeVideo, type CompressionStage } from './video-compression.js';
+import { assignMediaFolder } from './media-folders.js';
 
 export const MEDIA_FILE_LIMIT = 500 * 1024 * 1024;
 const SMALL_FILE_LIMIT = 25 * 1024 * 1024;
@@ -209,6 +210,7 @@ export async function importLibraryFileAsync(
   declaredSize?: number,
   createdBy?: string | null,
   existingJobId?: string,
+  folderId?: string | null,
 ): Promise<{ job: MediaJobRecord }> {
   const { filename, format, bounded, dir, ext, safeName, getSize } = validateImportInputs(name, source, expectedKind, declaredSize);
   const jobId = existingJobId || randomUUID();
@@ -233,6 +235,7 @@ export async function importLibraryFileAsync(
 
   if (format.kind !== 'video') {
     const uploaded = await importSmallLibraryAsset(storage, bounded, format, dir, safeName, ext);
+    await assignMediaFolder(pool, uploaded.item.key, folderId, createdBy);
     await ensureJob('uploading', 'Enregistrement dans le stockage média…', 90, uploaded.item.size);
     const completed = (await updateMediaJob(pool, storage, jobId, {
       status: 'completed',
@@ -284,6 +287,7 @@ export async function importLibraryFileAsync(
           });
         },
       );
+      await assignMediaFolder(pool, processed.item.key, folderId, createdBy);
       const completed = await updateMediaJob(pool, storage, jobId, {
         status: 'completed',
         stageLabel: 'Vidéo prête dans la médiathèque',
