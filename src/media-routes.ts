@@ -1,10 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { classifyMedia, ensureVideoPoster, findVideoPoster, importLibraryStream, InvalidMediaError, libraryItem, MediaTooLargeError } from './media-library.js';
 import { adminPermissions, type Admin } from './admin.js';
+import type { Database } from './db.js';
+import { createMediaJob, findMediaJob, listMediaJobs, updateMediaJob } from './media-jobs.js';
+import {
+  classifyMedia,
+  ensureVideoPoster,
+  findVideoPoster,
+  importLibraryFileAsync,
+  importLibraryStream,
+  InvalidMediaError,
+  libraryItem,
+  MediaTooLargeError,
+} from './media-library.js';
 import type { R2Storage } from './r2.js';
 
-export function adminMediaRoutes(storage: R2Storage | null) {
+export function adminMediaRoutes(storage: R2Storage | null, pool?: Database | null) {
   const router = new Hono<{ Variables: { admin: Admin } }>();
 
   router.use('*', async (c, next) => {
@@ -16,7 +28,7 @@ export function adminMediaRoutes(storage: R2Storage | null) {
     if (!canBreakfast && !canCommunityOrEventImage) {
       return c.json({ error: 'Accès à la médiathèque refusé.' }, 403);
     }
-    if (!storage) return c.json({ error: 'Le stockage Cloudflare R2 est indisponible.' }, 503);
+    if (!storage) return c.json({ error: 'Le stockage média est indisponible.' }, 503);
     await next();
   });
 
@@ -30,6 +42,60 @@ export function adminMediaRoutes(storage: R2Storage | null) {
       return item && (canAccessAll || item.kind === 'image') ? [item] : [];
     });
     return c.json({ items, nextCursor: page.nextCursor });
+  });
+
+  router.get('/jobs', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    return c.json({ jobs: await listMediaJobs(pool, storage!, libraryItem) });
+  });
+
+  router.post('/jobs', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({
+      filename: z.string().trim().min(1).max(240),
+      kind: z.enum(['image', 'video', 'pdf', 'audio']).default('video'),
+      originalBytes: z.coerce.number().int().min(0).max(600 * 1024 * 1024).optional(),
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'Paramètres de tâche invalides.' }, 400);
+    const job = await createMediaJob(pool, storage!, {
+      id: randomUUID(),
+      kind: parsed.data.kind,
+      filename: parsed.data.filename,
+      status: 'queued',
+      stageLabel: 'Envoi vers le serveur…',
+      progress: 0,
+      originalBytes: parsed.data.originalBytes ?? 0,
+      createdBy: c.get('admin').user_id,
+    }, libraryItem);
+    return c.json({ job }, 201);
+  });
+
+  router.post('/jobs/:id/fail', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    const body = await c.req.json().catch(() => ({})) as { message?: string };
+    const updated = await updateMediaJob(pool, storage!, c.req.param('id'), {
+      status: 'failed',
+      stageLabel: 'Envoi interrompu',
+      errorMessage: typeof body?.message === 'string' && body.message.trim()
+        ? body.message.trim().slice(0, 300)
+        : 'L’envoi vers le serveur a été interrompu avant sa fin.',
+    }, libraryItem);
+    return updated ? c.json({ job: updated }) : c.json({ error: 'Tâche introuvable.' }, 404);
+  });
+
+  router.get('/jobs/:id', async c => {
+    if (!adminPermissions(c.get('admin').role).includes('breakfasts:write')) {
+      return c.json({ error: 'Accès refusé.' }, 403);
+    }
+    const job = await findMediaJob(pool, storage!, c.req.param('id'), libraryItem);
+    return job ? c.json({ job }) : c.json({ error: 'Tâche d’import introuvable.' }, 404);
   });
 
   router.get('/file', async c => {
@@ -62,9 +128,26 @@ export function adminMediaRoutes(storage: R2Storage | null) {
     if (!filename || !body) return c.json({ error: 'Sélectionnez un fichier à importer.' }, 400);
     const requestedKind = z.enum(['image', 'video', 'pdf', 'audio']).optional().safeParse(c.req.query('kind'));
     if (!requestedKind.success) return c.json({ error: 'Catégorie de média invalide.' }, 400);
+    const rawJobId = c.req.query('jobId');
+    const jobIdParsed = rawJobId ? z.string().uuid().safeParse(rawJobId) : undefined;
+    if (jobIdParsed && !jobIdParsed.success) return c.json({ error: 'Identifiant de tâche invalide.' }, 400);
     try {
       const length = c.req.header('Content-Length');
-      return c.json(await importLibraryStream(storage!, filename, body, requestedKind.data, length ? Number(length) : undefined), 201);
+      const declaredSize = length ? Number(length) : undefined;
+      if (c.req.query('async') === '1') {
+        const result = await importLibraryFileAsync(
+          storage!,
+          pool,
+          filename,
+          body,
+          requestedKind.data,
+          declaredSize,
+          c.get('admin').user_id,
+          jobIdParsed?.data,
+        );
+        return c.json(result, 202);
+      }
+      return c.json(await importLibraryStream(storage!, filename, body, requestedKind.data, declaredSize), 201);
     } catch (error) {
       if (error instanceof MediaTooLargeError) return c.json({ error: error.message }, 413);
       if (error instanceof InvalidMediaError) return c.json({ error: error.message }, 400);

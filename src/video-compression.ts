@@ -5,8 +5,10 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+export type CompressionStage = 'compressing' | 'extracting_audio' | 'extracting_thumbnail';
+
 export type CompressionOptions = {
-  /** Facteur qualité CRF H.264 (26–30 recommandé pour mobile & quota R2 10 Go). Défaut : 28 */
+  /** Facteur qualité CRF H.264 (26–30 recommandé pour mobile). Défaut : 28 */
   crf?: number;
   /** Débit vidéo maximal (ex. '900k'). Défaut : '900k' */
   maxRate?: string;
@@ -18,6 +20,8 @@ export type CompressionOptions = {
   extractAudio?: boolean;
   /** Extraire une miniature JPEG. Défaut : true */
   extractThumbnail?: boolean;
+  /** Callback optionnel de progression des étapes de traitement vidéo. */
+  onProgress?: (stage: CompressionStage, detail: string, progress: number) => void | Promise<void>;
 };
 
 export type CompressedVideoResult = {
@@ -131,6 +135,8 @@ export async function compressBreakfastVideo(
   const originalBytes = originalStat.size;
   const probe = await probeVideo(inputPath);
 
+  await options.onProgress?.('compressing', 'Compression vidéo en cours…', 35);
+
   const encodedPath = join(outputDir, 'video-compressed.mp4');
   const finalVideoPath = join(outputDir, 'video.mp4');
   let usedOriginalRemux = false;
@@ -235,10 +241,13 @@ export async function compressBreakfastVideo(
     return candidateThumb;
   };
 
-  const [audioPath, thumbnailPath] = await Promise.all([
-    extractAudioTask(),
-    extractThumbnailTask(),
-  ]);
+  const [audioPath, thumbnailPath] = await (async () => {
+    await options.onProgress?.('extracting_audio', 'Extraction audio MP3 et miniature…', 72);
+    return Promise.all([
+      extractAudioTask(),
+      extractThumbnailTask(),
+    ]);
+  })();
 
   return {
     videoPath: finalVideoPath,

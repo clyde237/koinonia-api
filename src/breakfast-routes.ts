@@ -19,7 +19,15 @@ import {
   type MediaKeysPatch,
 } from './breakfasts-repository.js';
 import { createR2Storage, R2_FREE_QUOTA_BYTES, type R2Storage } from './r2.js';
-import { importLibraryFile, InvalidMediaError, resolveMediaReferences, type MediaReferences } from './media-library.js';
+import {
+  attachJobToBreakfast,
+  detachJobsForBreakfast,
+  findMediaJob,
+  isActiveMediaJobStatus,
+  listPendingJobsForBreakfasts,
+  type MediaJobRecord,
+} from './media-jobs.js';
+import { importLibraryFile, InvalidMediaError, libraryItem, resolveMediaReferences, type MediaReferences } from './media-library.js';
 import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js';
 import { notifyBreakfastScheduleChanged } from './cron.js';
 import {
@@ -56,6 +64,7 @@ const createSchema = z.object({
   publishedOn: publishedOnSchema,
   publishTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'L’heure de publication est invalide.').optional(),
   media: z.object({ video: mediaReference, cover: mediaReference, pdf: mediaReference }).strict().optional(),
+  videoJobId: z.string().uuid().nullable().optional(),
   durationSeconds: z.coerce.number().int().min(0).max(18000).optional(),
 });
 
@@ -125,6 +134,7 @@ async function parseBreakfastPayload(c: { req: { header: (k: string) => string |
       ...(str('status') !== undefined ? { status: str('status') } : {}),
       ...(str('publishedOn') !== undefined ? { publishedOn: str('publishedOn') || null } : {}),
       ...(str('publishTime') !== undefined ? { publishTime: str('publishTime') } : {}),
+      ...(str('videoJobId') !== undefined ? { videoJobId: str('videoJobId') || null } : {}),
       ...(str('durationSeconds') !== undefined ? { durationSeconds: str('durationSeconds') } : {}),
     };
     return {
@@ -147,7 +157,7 @@ async function prepareMedia(storage: R2Storage | null, media: MediaReferences | 
   const references = { ...media };
   const uploads = ['video', 'pdf', 'cover'] as const;
   if (!Object.keys(references).length && !uploads.some(field => files[field])) return { patch: {} as MediaKeysPatch };
-  if (!storage) throw new InvalidMediaError('Configurez Cloudflare R2 avant d’associer un média.');
+  if (!storage) throw new InvalidMediaError('Configurez le stockage média avant d’associer un média.');
   let compression;
   for (const field of uploads) {
     const file = files[field];
@@ -155,16 +165,24 @@ async function prepareMedia(storage: R2Storage | null, media: MediaReferences | 
     const expectedKind = field === 'cover' ? 'image' : field;
     const imported = await importLibraryFile(storage, file, expectedKind);
     references[field] = imported.item.key;
-    if (imported.compression) compression = imported.compression;
+    if ('compression' in imported && imported.compression) compression = imported.compression;
   }
   return { patch: await resolveMediaReferences(storage, references), compression };
 }
 
-function publicationError(input: z.infer<typeof updateSchema>, patch: MediaKeysPatch, current?: DbBreakfastRow) {
+function publicationError(
+  input: z.infer<typeof updateSchema>,
+  patch: MediaKeysPatch,
+  current?: DbBreakfastRow,
+  pendingVideoJob?: MediaJobRecord,
+) {
   const format = input.format ?? current?.format ?? 'both';
   const status = input.status ?? current?.status ?? 'draft';
   const video = patch.videoKey === undefined ? current?.video_key : patch.videoKey;
-  if (status !== 'draft' && status !== 'archived' && format !== 'text' && !video) {
+  if (status === 'published' && format !== 'text' && !video && pendingVideoJob) {
+    return 'La vidéo est encore en cours de traitement. Enregistrez en brouillon ou programmez ce Breakfast pour le publier automatiquement dès qu’elle sera prête.';
+  }
+  if (status !== 'draft' && status !== 'archived' && format !== 'text' && !video && !pendingVideoJob) {
     return 'Associez une vidéo avant de publier ou de programmer ce Breakfast.';
   }
   return null;
@@ -173,10 +191,44 @@ function publicationError(input: z.infer<typeof updateSchema>, patch: MediaKeysP
 export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { config: Config; pool: Database; r2?: R2Storage | null; zernioClient?: ZernioSdkLike | null }) {
   const storage = r2 !== undefined ? r2 : createR2Storage(config);
   const router = new Hono<Context>();
-  const record = async (row: DbBreakfastRow, preloadedFacebook?: FacebookPublicationRecord[]) => {
+  const resolveVideoJobSelection = async (
+    media: MediaReferences | undefined,
+    videoJobId: string | null | undefined,
+  ): Promise<{ media: MediaReferences | undefined; pendingJob?: MediaJobRecord }> => {
+    if (!videoJobId) return { media };
+    const job = await findMediaJob(pool, storage, videoJobId, libraryItem);
+    if (!job || job.kind !== 'video') {
+      throw new InvalidMediaError('La tâche vidéo sélectionnée est introuvable.');
+    }
+    if (job.status === 'failed') {
+      throw new InvalidMediaError(job.errorMessage || 'Le traitement de la vidéo sélectionnée a échoué.');
+    }
+    if (job.status === 'completed' && job.mediaKey) {
+      return { media: { ...media, video: job.mediaKey } };
+    }
+    if (isActiveMediaJobStatus(job.status)) {
+      return { media, pendingJob: job };
+    }
+    return { media };
+  };
+  const record = async (
+    row: DbBreakfastRow,
+    preloadedFacebook?: FacebookPublicationRecord[],
+    preloadedJob?: MediaJobRecord,
+  ) => {
     const base = dbRowToAdminRecord(row, config.API_URL, storage);
     const pubs = preloadedFacebook ?? (await getFacebookPublicationsForBreakfastIds(pool, [row.id])).get(row.id);
     if (pubs?.length) base.facebookPublications = pubs;
+    const job = preloadedJob ?? (await listPendingJobsForBreakfasts(pool, storage, [row.id], libraryItem)).get(row.id);
+    if (job) {
+      base.pendingVideoJob = {
+        id: job.id,
+        status: job.status,
+        stageLabel: job.stageLabel,
+        progress: job.progress,
+        ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
+      };
+    }
     return base;
   };
   const getRow = (id: string) => queryDbBreakfastById(pool, id);
@@ -194,16 +246,41 @@ export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { confi
   });
 
   router.get('/storage', async c => {
-    if (storage) return c.json(await storage.getUsageStats());
+    if (storage) {
+      const stats = await storage.getUsageStats();
+      return c.json({
+        configured: stats.configured,
+        totalBytes: stats.totalBytes,
+        objectCount: stats.objectCount,
+        quotaBytes: stats.quotaBytes,
+      });
+    }
     return c.json({ configured: false, totalBytes: 0, objectCount: 0, quotaBytes: R2_FREE_QUOTA_BYTES });
   });
 
   router.get('/', async c => {
     const items = await listAdminBreakfasts(pool, config.API_URL, storage);
-    const pubMap = await getFacebookPublicationsForBreakfastIds(pool, items.map(i => i.id));
+    const ids = items.map(i => i.id);
+    const [pubMap, pendingJobs] = await Promise.all([
+      getFacebookPublicationsForBreakfastIds(pool, ids),
+      listPendingJobsForBreakfasts(pool, storage, ids, libraryItem),
+    ]);
     return c.json(items.map(item => {
       const pubs = pubMap.get(item.id);
-      return pubs?.length ? { ...item, facebookPublications: pubs } : item;
+      const job = pendingJobs.get(item.id);
+      return {
+        ...item,
+        ...(pubs?.length ? { facebookPublications: pubs } : {}),
+        ...(job ? {
+          pendingVideoJob: {
+            id: job.id,
+            status: job.status,
+            stageLabel: job.stageLabel,
+            progress: job.progress,
+            ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
+          },
+        } : {}),
+      };
     }));
   });
 
@@ -233,10 +310,14 @@ export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { confi
     const permission = validateStatusAndPermissions(admin, input.status, input.publishedOn, input.publishTime);
     if (permission) return c.json({ error: permission.message }, permission.status as 400 | 403);
     try {
-      const { patch, compression } = await prepareMedia(storage, input.media, files);
-      const issue = publicationError(input, patch);
+      const { media: resolvedMedia, pendingJob } = await resolveVideoJobSelection(input.media, input.videoJobId);
+      const { patch, compression } = await prepareMedia(storage, resolvedMedia, files);
+      const issue = publicationError(input, patch, undefined, pendingJob);
       if (issue) return c.json({ error: issue }, 400);
       const row = await insertBreakfast(pool, input, admin.user_id, patch);
+      if (pendingJob) {
+        await attachJobToBreakfast(pool, storage, pendingJob.id, row.id);
+      }
       notifyBreakfastScheduleChanged();
       let facebookSummary: PublishBreakfastFacebookSummary | undefined;
       if (row.status === 'published') {
@@ -250,7 +331,7 @@ export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { confi
         });
       }
       return c.json({
-        item: await record(row, facebookSummary?.publications),
+        item: await record(row, facebookSummary?.publications, pendingJob),
         compression,
         ...(facebookSummary ? { facebookSummary } : {}),
       }, 201);
@@ -278,11 +359,20 @@ export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { confi
       if (permission) return c.json({ error: permission.message }, permission.status as 400 | 403);
     }
     try {
-      const { patch, compression } = await prepareMedia(storage, input.media, files);
-      const issue = publicationError(input, patch, current);
+      const { media: resolvedMedia, pendingJob } = await resolveVideoJobSelection(input.media, input.videoJobId);
+      const { patch, compression } = await prepareMedia(storage, resolvedMedia, files);
+      const existingPendingJob = pendingJob ?? (input.videoJobId === null || patch.videoKey !== undefined
+        ? undefined
+        : (await listPendingJobsForBreakfasts(pool, storage, [current.id], libraryItem)).get(current.id));
+      const issue = publicationError(input, patch, current, existingPendingJob);
       if (issue) return c.json({ error: issue }, 400);
       const row = await updateBreakfast(pool, current, input, admin.user_id, patch);
       if (!row) return c.json({ error: 'Le Breakfast a changé. Rechargez la page avant de réessayer.' }, 409);
+      if (pendingJob) {
+        await attachJobToBreakfast(pool, storage, pendingJob.id, row.id);
+      } else if (input.videoJobId === null || patch.videoKey !== undefined) {
+        await detachJobsForBreakfast(pool, storage, row.id);
+      }
       notifyBreakfastScheduleChanged();
       let facebookSummary: PublishBreakfastFacebookSummary | undefined;
       if (row.status === 'published') {
@@ -297,7 +387,7 @@ export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { confi
         });
       }
       return c.json({
-        item: await record(row, facebookSummary?.publications),
+        item: await record(row, facebookSummary?.publications, existingPendingJob),
         compression,
         ...(facebookSummary ? { facebookSummary } : {}),
       });

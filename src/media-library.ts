@@ -4,9 +4,16 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import type { Database } from './db.js';
 import type { R2Storage } from './r2.js';
 import type { MediaKeysPatch } from './breakfasts-repository.js';
-import { compressBreakfastVideo, extractVideoThumbnail, probeVideo } from './video-compression.js';
+import {
+  createMediaJob,
+  finalizeJobAttachments,
+  updateMediaJob,
+  type MediaJobRecord,
+} from './media-jobs.js';
+import { compressBreakfastVideo, extractVideoThumbnail, probeVideo, type CompressionStage } from './video-compression.js';
 
 export const MEDIA_FILE_LIMIT = 500 * 1024 * 1024;
 const SMALL_FILE_LIMIT = 25 * 1024 * 1024;
@@ -80,9 +87,57 @@ export function importLibraryFile(storage: R2Storage, file: File, expectedKind?:
   return importLibraryStream(storage, file.name, file.stream(), expectedKind, file.size);
 }
 
-export async function importLibraryStream(
-  storage: R2Storage, name: string, source: ReadableStream<Uint8Array>, expectedKind?: MediaKind, declaredSize?: number,
+async function processVideoUploadToStorage(
+  storage: R2Storage,
+  folder: string,
+  inputPath: string,
+  dir: string,
+  safeName: string,
+  onProgress?: (stage: CompressionStage | 'uploading', detail: string, progress: number) => void | Promise<void>,
 ) {
+  const uploaded: string[] = [];
+  try {
+    const result = await compressBreakfastVideo(inputPath, folder, {
+      onProgress,
+    }).catch(() => {
+      throw new InvalidMediaError('La vidéo ne peut pas être traitée. Vérifiez son format et la disponibilité de FFmpeg.');
+    });
+    await onProgress?.('uploading', 'Enregistrement dans le stockage média…', 88);
+    // Le fichier principal arrive après les dérivés pour qu’une sélection ne voie jamais un import incomplet.
+    const key = `${dir}/${safeName}.mp4`;
+    const { thumbnail, audio } = derivativeKeys(key);
+    const derivativeUploads: Promise<unknown>[] = [];
+    if (result.thumbnailPath) {
+      uploaded.push(thumbnail);
+      derivativeUploads.push(storage.uploadFile(thumbnail, result.thumbnailPath, 'image/jpeg'));
+    }
+    if (result.audioPath && audio) {
+      uploaded.push(audio);
+      derivativeUploads.push(storage.uploadFile(audio, result.audioPath, 'audio/mpeg'));
+    }
+    const settled = await Promise.allSettled(derivativeUploads);
+    const failed = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+    if (failed) throw failed.reason;
+    const object = await storage.uploadFile(key, result.videoPath, 'video/mp4', {
+      duration: String(result.durationSeconds), 'original-bytes': String(result.originalBytes),
+    });
+    return {
+      item: libraryItem(object)!,
+      audioKey: result.audioPath && audio ? audio : undefined,
+      thumbnailKey: result.thumbnailPath ? thumbnail : undefined,
+      compression: {
+        originalBytes: result.originalBytes, compressedBytes: result.compressedBytes,
+        savedBytes: result.savedBytes, savedPercent: result.savedPercent,
+        durationSeconds: result.durationSeconds, storage: 'r2' as const,
+      },
+    };
+  } catch (error) {
+    await storage.deleteKeys(uploaded).catch(() => {});
+    throw error;
+  }
+}
+
+function validateImportInputs(name: string, source: ReadableStream<Uint8Array>, expectedKind?: MediaKind, declaredSize?: number) {
   const filename = basename(name.replaceAll('\\', '/')).replace(/[\x00-\x1f\x7f]/g, '').normalize();
   const format = classifyMedia(filename);
   if (!format) throw new InvalidMediaError('Choisissez un fichier JPEG, PNG, WebP, MP4, MOV, WebM, M4V, MP3 ou PDF.');
@@ -104,55 +159,160 @@ export async function importLibraryStream(
   const dir = `library/${format.kind}/${randomUUID()}`;
   const ext = extname(filename);
   const safeName = filename.slice(0, -ext.length).slice(0, 120).trim() || 'fichier';
+  return { filename, format, bounded, dir, ext, safeName, getSize: () => size };
+}
+
+async function importSmallLibraryAsset(
+  storage: R2Storage,
+  bounded: ReadableStream<Uint8Array>,
+  format: { kind: MediaKind; mime: string },
+  dir: string,
+  safeName: string,
+  ext: string,
+) {
+  const bytes = new Uint8Array(await new Response(bounded).arrayBuffer());
+  const header = bytes.subarray(0, 12);
+  const valid = format.kind === 'image' ? validImage(header, format.mime)
+    : format.kind === 'pdf' ? Buffer.from(header).subarray(0, 5).toString() === '%PDF-'
+    : (header[0] === 0xff && (header[1] & 0xe0) === 0xe0) || Buffer.from(header).subarray(0, 3).toString() === 'ID3';
+  if (!valid) throw new InvalidMediaError('Le contenu du fichier ne correspond pas à son format.');
+  const key = `${dir}/${safeName}${ext.toLowerCase()}`;
+  const object = await storage.uploadBuffer(key, bytes, format.mime);
+  return { item: libraryItem(object)! };
+}
+
+export async function importLibraryStream(
+  storage: R2Storage, name: string, source: ReadableStream<Uint8Array>, expectedKind?: MediaKind, declaredSize?: number,
+) {
+  const { format, bounded, dir, ext, safeName } = validateImportInputs(name, source, expectedKind, declaredSize);
   if (format.kind !== 'video') {
-    const bytes = new Uint8Array(await new Response(bounded).arrayBuffer());
-    const header = bytes.subarray(0, 12);
-    const valid = format.kind === 'image' ? validImage(header, format.mime)
-      : format.kind === 'pdf' ? Buffer.from(header).subarray(0, 5).toString() === '%PDF-'
-      : (header[0] === 0xff && (header[1] & 0xe0) === 0xe0) || Buffer.from(header).subarray(0, 3).toString() === 'ID3';
-    if (!valid) throw new InvalidMediaError('Le contenu du fichier ne correspond pas à son format.');
-    const key = `${dir}/${safeName}${ext.toLowerCase()}`;
-    const object = await storage.uploadBuffer(key, bytes, format.mime);
-    return { item: libraryItem(object)! };
+    return importSmallLibraryAsset(storage, bounded, format, dir, safeName, ext);
   }
 
   const folder = await mkdtemp(join(tmpdir(), 'koinonia-media-'));
-  const uploaded: string[] = [];
   try {
     const input = join(folder, 'input' + ext.toLowerCase());
     await pipeline(bounded, createWriteStream(input));
-    const result = await compressBreakfastVideo(input, folder).catch(() => {
-      throw new InvalidMediaError('La vidéo ne peut pas être traitée. Vérifiez son format et la disponibilité de FFmpeg.');
-    });
-    // Le fichier principal arrive après les dérivés pour qu’une sélection ne voie jamais un import incomplet.
-    const key = `${dir}/${safeName}.mp4`;
-    const { thumbnail, audio } = derivativeKeys(key);
-    const derivativeUploads: Promise<unknown>[] = [];
-    if (result.thumbnailPath) {
-      uploaded.push(thumbnail);
-      derivativeUploads.push(storage.uploadFile(thumbnail, result.thumbnailPath, 'image/jpeg'));
-    }
-    if (result.audioPath && audio) {
-      uploaded.push(audio);
-      derivativeUploads.push(storage.uploadFile(audio, result.audioPath, 'audio/mpeg'));
-    }
-    const settled = await Promise.allSettled(derivativeUploads);
-    const failed = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
-    if (failed) throw failed.reason;
-    const object = await storage.uploadFile(key, result.videoPath, 'video/mp4', {
-      duration: String(result.durationSeconds), 'original-bytes': String(result.originalBytes),
-    });
-    return { item: libraryItem(object)!, compression: {
-      originalBytes: result.originalBytes, compressedBytes: result.compressedBytes,
-      savedBytes: result.savedBytes, savedPercent: result.savedPercent,
-      durationSeconds: result.durationSeconds, storage: 'r2' as const,
-    } };
-  } catch (error) {
-    await storage.deleteKeys(uploaded).catch(() => {});
-    throw error;
+    const processed = await processVideoUploadToStorage(storage, folder, input, dir, safeName);
+    return { item: processed.item, compression: processed.compression };
   } finally {
     await rm(folder, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+export async function importLibraryFileAsync(
+  storage: R2Storage,
+  pool: Database | null | undefined,
+  name: string,
+  source: ReadableStream<Uint8Array>,
+  expectedKind?: MediaKind,
+  declaredSize?: number,
+  createdBy?: string | null,
+  existingJobId?: string,
+): Promise<{ job: MediaJobRecord }> {
+  const { filename, format, bounded, dir, ext, safeName, getSize } = validateImportInputs(name, source, expectedKind, declaredSize);
+  const jobId = existingJobId || randomUUID();
+  const ensureJob = async (status: MediaJobRecord['status'], stageLabel: string, progress: number, originalBytes = 0) => {
+    if (existingJobId) {
+      const updated = await updateMediaJob(pool, storage, existingJobId, {
+        status, stageLabel, progress, originalBytes,
+      }, libraryItem);
+      if (updated) return updated;
+    }
+    return createMediaJob(pool, storage, {
+      id: jobId,
+      kind: format.kind,
+      filename,
+      status,
+      stageLabel,
+      progress,
+      originalBytes,
+      createdBy,
+    }, libraryItem);
+  };
+
+  if (format.kind !== 'video') {
+    const uploaded = await importSmallLibraryAsset(storage, bounded, format, dir, safeName, ext);
+    await ensureJob('uploading', 'Enregistrement dans le stockage média…', 90, uploaded.item.size);
+    const completed = (await updateMediaJob(pool, storage, jobId, {
+      status: 'completed',
+      stageLabel: 'Import terminé',
+      progress: 100,
+      mediaKey: uploaded.item.key,
+      originalBytes: uploaded.item.size,
+      compressedBytes: uploaded.item.size,
+    }, libraryItem))!;
+    return { job: completed };
+  }
+
+  const folder = await mkdtemp(join(tmpdir(), 'koinonia-media-'));
+  const input = join(folder, 'input' + ext.toLowerCase());
+  try {
+    await pipeline(bounded, createWriteStream(input));
+  } catch (error) {
+    await rm(folder, { recursive: true, force: true }).catch(() => {});
+    if (existingJobId) {
+      await updateMediaJob(pool, storage, existingJobId, {
+        status: 'failed',
+        stageLabel: 'Échec du téléversement',
+        errorMessage: error instanceof Error ? error.message : 'Envoi interrompu.',
+      }).catch(() => {});
+    }
+    throw error;
+  }
+
+  const initialJob = await ensureJob(
+    'compressing',
+    'Compression vidéo en cours…',
+    25,
+    getSize() || declaredSize || 0,
+  );
+
+  void (async () => {
+    try {
+      const processed = await processVideoUploadToStorage(
+        storage,
+        folder,
+        input,
+        dir,
+        safeName,
+        async (stage, detail, progress) => {
+          await updateMediaJob(pool, storage, jobId, {
+            status: stage,
+            stageLabel: detail,
+            progress,
+          });
+        },
+      );
+      const completed = await updateMediaJob(pool, storage, jobId, {
+        status: 'completed',
+        stageLabel: 'Vidéo prête dans la médiathèque',
+        progress: 100,
+        mediaKey: processed.item.key,
+        audioKey: processed.audioKey ?? null,
+        thumbnailKey: processed.thumbnailKey ?? null,
+        durationSeconds: processed.compression.durationSeconds,
+        originalBytes: processed.compression.originalBytes,
+        compressedBytes: processed.compression.compressedBytes,
+      }, libraryItem);
+      if (completed) {
+        await finalizeJobAttachments(pool, storage, completed);
+      }
+    } catch (error) {
+      const message = error instanceof Error && error.message
+        ? error.message
+        : 'Le traitement vidéo a échoué.';
+      await updateMediaJob(pool, storage, jobId, {
+        status: 'failed',
+        stageLabel: 'Échec du traitement',
+        errorMessage: message,
+      }).catch(() => {});
+    } finally {
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
+    }
+  })();
+
+  return { job: initialJob };
 }
 
 export async function findVideoPoster(storage: R2Storage, videoKey: string) {
@@ -196,7 +356,7 @@ async function resolveLibraryVideo(storage: R2Storage, key: string): Promise<Med
   let thumbnailKey = await findVideoPoster(storage, key);
   let durationSeconds = Number(object.metadata?.duration) || undefined;
   if (!thumbnailKey || durationSeconds === undefined) {
-    if (object.size > MEDIA_FILE_LIMIT) throw new InvalidMediaError('La vidéo R2 dépasse la taille de traitement autorisée.');
+    if (object.size > MEDIA_FILE_LIMIT) throw new InvalidMediaError('La vidéo dépasse la taille de traitement autorisée.');
     const folder = await mkdtemp(join(tmpdir(), 'koinonia-frame-'));
     try {
       const file = join(folder, 'video.mp4');
@@ -253,7 +413,7 @@ export async function resolveR2ImageKey(
   if (imageRef === undefined) return undefined;
   if (imageRef === null || imageRef.trim() === '') return null;
   if (!storage) {
-    throw new InvalidMediaError('Configurez Cloudflare R2 avant d’associer une image.');
+    throw new InvalidMediaError('Configurez le stockage média avant d’associer une image.');
   }
   const key = imageRef.trim();
   if (libraryItem({ key, size: 0 })?.kind !== 'image' || !(await storage.headObject(key))) {

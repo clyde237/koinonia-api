@@ -353,7 +353,7 @@ async function executePublishBreakfastToFacebook(options: {
     return {
       attempted: false,
       skippedReason: 'not_configured',
-      message: 'Zernio n’est pas encore configuré (ZERNIO_API_KEY manquant).',
+      message: 'Le service de diffusion Facebook n’est pas encore configuré sur le serveur.',
       publications: existing,
     };
   }
@@ -383,7 +383,7 @@ async function executePublishBreakfastToFacebook(options: {
           content: kind === 'video' ? buildBreakfastFacebookVideoContent(row) : buildBreakfastFacebookReadingContent(row),
           mediaType: kind === 'video' ? 'video' : (row.cover_key ? 'image' : 'none'),
           status: 'failed',
-          errorMessage: 'Aucune page Facebook connectée sur votre compte Zernio.',
+          errorMessage: 'Aucune page Facebook connectée sur le service de diffusion.',
           createdBy: adminUserId ?? null,
         });
       }
@@ -391,14 +391,14 @@ async function executePublishBreakfastToFacebook(options: {
       return {
         attempted: true,
         skippedReason: 'no_account',
-        message: 'Aucune page Facebook connectée sur votre compte Zernio.',
+        message: 'Aucune page Facebook connectée sur le service de diffusion.',
         publications: updated,
       };
     }
     accountId = discovery.selectedAccount.accountId;
     pageId = discovery.selectedPageId;
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Erreur de découverte du compte Facebook Zernio.';
+    const message = error instanceof Error ? error.message : 'Erreur de découverte du compte Facebook.';
     for (const kind of pendingFormats) {
       await upsertBreakfastFacebookPublication(pool, {
         breakfastId: row.id,

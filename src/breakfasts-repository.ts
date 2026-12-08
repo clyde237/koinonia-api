@@ -58,6 +58,13 @@ export type AdminBreakfastRecord = BreakfastItem & {
   storage: 'r2' | 'local';
   createdAt?: string;
   updatedAt?: string;
+  pendingVideoJob?: {
+    id: string;
+    status: string;
+    stageLabel: string;
+    progress: number;
+    errorMessage?: string;
+  };
   facebookPublications?: BreakfastFacebookPublicationSummary[];
 };
 
@@ -254,6 +261,13 @@ export async function promoteDueScheduledBreakfasts(pool: unknown): Promise<DbBr
              ELSE TIME '06:00'
            END
          ) AT TIME ZONE 'Africa/Douala' <= now()
+         AND NOT EXISTS (
+           SELECT 1
+           FROM koinonia_media_job_breakfasts mjb
+           JOIN koinonia_media_jobs j ON j.id = mjb.job_id
+           WHERE mjb.breakfast_id = koinonia_breakfasts.id
+             AND j.status <> 'completed'
+         )
        RETURNING ${COLUMNS}`,
       [],
     );

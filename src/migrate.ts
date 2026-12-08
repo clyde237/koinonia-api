@@ -8,7 +8,7 @@ try {
   await pool.query('CREATE TABLE IF NOT EXISTS koinonia_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
   const existing = await pool.query('SELECT name FROM koinonia_migrations');
   const applied = new Set((existing.rows as { name: string }[]).map(row => row.name));
-  for (const name of ['001_profiles', '002_admins', '003_admin_auth', '004_breakfasts', '005_communities', '006_community_photo', '007_events', '008_breakfast_notifications', '009_scoped_admin_roles', '010_zernio_facebook', '011_suggestions']) {
+  for (const name of ['001_profiles', '002_admins', '003_admin_auth', '004_breakfasts', '005_communities', '006_community_photo', '007_events', '008_breakfast_notifications', '009_scoped_admin_roles', '010_zernio_facebook', '011_suggestions', '012_media_jobs']) {
     if (applied.has(name)) continue;
     const sql = await readFile(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8');
     await pool.transaction([

@@ -306,18 +306,18 @@ export function createZernioClient(apiKey: string): ZernioSdkLike {
 
 function localizedZernioMessage(status: number, rawMessage?: string, code?: string): string {
   if (status === 401) {
-    return 'Clé API Zernio invalide ou expirée. Vérifiez ZERNIO_API_KEY dans koinonia-api/.env.';
+    return 'Clé d’accès du service Facebook invalide ou expirée. Vérifiez la configuration serveur.';
   }
   if (status === 402 || code === 'ANALYTICS_ADDON_REQUIRED') {
-    return 'Le module Analytics Zernio est requis sur votre abonnement pour lire les statistiques Facebook.';
+    return 'Le module Analytics est requis sur votre service de diffusion pour lire les statistiques Facebook.';
   }
   if (status === 403) {
-    return rawMessage || 'Accès refusé par Zernio ou autorisations Facebook insuffisantes.';
+    return rawMessage || 'Accès refusé ou autorisations Facebook insuffisantes.';
   }
   if (status === 429) {
-    return 'Limite de requêtes Zernio atteinte. Réessayez dans quelques instants.';
+    return 'Limite de requêtes atteinte sur le service Facebook. Réessayez dans quelques instants.';
   }
-  return rawMessage || `Le service Zernio a renvoyé une erreur (${status}).`;
+  return rawMessage || `Le service de diffusion Facebook a renvoyé une erreur (${status}).`;
 }
 
 function normalizeError(err: unknown): ZernioIntegrationError {
@@ -329,7 +329,7 @@ function normalizeError(err: unknown): ZernioIntegrationError {
       err.code,
     );
   }
-  const msg = err instanceof Error ? err.message : 'Erreur de communication avec Zernio.';
+  const msg = err instanceof Error ? err.message : 'Erreur de communication avec le service Facebook.';
   return new ZernioIntegrationError(msg, 502);
 }
 
@@ -524,7 +524,7 @@ export async function createFacebookPost(
 
   const zernioPostId = post?._id;
   if (!zernioPostId) {
-    throw new ZernioIntegrationError('Réponse Zernio incomplète : identifiant de publication manquant.', 502);
+    throw new ZernioIntegrationError('Réponse incomplète du service Facebook : identifiant de publication manquant.', 502);
   }
 
   return {
@@ -597,7 +597,7 @@ export async function resolveBreakfastMediaDirectUrl(
     }),
   );
   if (!presign.uploadUrl || !presign.publicUrl) {
-    throw new ZernioIntegrationError('Impossible d’obtenir une URL de transfert Zernio pour le média.', 502);
+    throw new ZernioIntegrationError('Impossible d’obtenir une URL de transfert pour le média Facebook.', 502);
   }
   const putRes = await fetch(presign.uploadUrl, {
     method: 'PUT',
@@ -606,7 +606,7 @@ export async function resolveBreakfastMediaDirectUrl(
     signal: AbortSignal.timeout(120_000),
   });
   if (!putRes.ok) {
-    throw new ZernioIntegrationError(`Échec du transfert du média vers Zernio (${putRes.status}).`, 502);
+    throw new ZernioIntegrationError(`Échec du transfert du média vers le service Facebook (${putRes.status}).`, 502);
   }
   return presign.publicUrl;
 }
@@ -674,7 +674,7 @@ export async function fetchFacebookPageAnalytics(
       connected: false,
       analyticsAvailable: false,
       unavailableReason: 'no_account',
-      message: 'Aucune page Facebook connectée sur votre compte Zernio.',
+      message: 'Aucune page Facebook connectée sur le service de diffusion.',
       dateRange: { from, to },
       kpis: {
         pageViews: 0,
