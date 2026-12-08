@@ -51,7 +51,7 @@ function derivativeKeys(videoKey: string) {
 
 export function libraryItem(object: { key: string; size: number; modifiedAt?: string }) {
   const format = classifyMedia(object.key);
-  if (!format || object.key.startsWith('library/previews/') ||
+  if (!format || object.key.startsWith('library/previews/') || object.key.startsWith('suggestions/') ||
       (/^(?:library\/video\/[^/]+\/_frame|breakfasts\/[^/]+\/thumbnail)\.jpg$/i).test(object.key)) return undefined;
   const legacy = /^breakfasts\/([^/]+)\/(?:video|audio|cover|document)(\.[a-z0-9]+)$/i.exec(object.key);
   const name = legacy ? `${legacy[1].replaceAll('-', ' ')}${legacy[2]}` : basename(object.key);
@@ -62,11 +62,18 @@ export function libraryItem(object: { key: string; size: number; modifiedAt?: st
   };
 }
 
-function validImage(bytes: Uint8Array, mime: string) {
+export function validImage(bytes: Uint8Array, mime: string) {
   const header = Buffer.from(bytes);
   if (mime === 'image/jpeg') return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
   if (mime === 'image/png') return header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
   return header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP';
+}
+
+export function detectImageFormat(bytes: Uint8Array): { ext: 'jpg' | 'png' | 'webp'; mime: 'image/jpeg' | 'image/png' | 'image/webp' } | null {
+  if (validImage(bytes, 'image/jpeg')) return { ext: 'jpg', mime: 'image/jpeg' };
+  if (validImage(bytes, 'image/png')) return { ext: 'png', mime: 'image/png' };
+  if (validImage(bytes, 'image/webp')) return { ext: 'webp', mime: 'image/webp' };
+  return null;
 }
 
 export function importLibraryFile(storage: R2Storage, file: File, expectedKind?: MediaKind) {
