@@ -8,6 +8,7 @@ import { adminBreakfastRoutes } from './breakfast-routes.js';
 import { adminCommunitiesRoutes, adminMembershipsRoutes, adminMembersRoutes } from './admin-community-routes.js';
 import { adminEventsRoutes } from './admin-events-routes.js';
 import { adminFacebookRoutes } from './admin-facebook-routes.js';
+import { adminSuggestionsRoutes } from './suggestion-routes.js';
 import { createR2Storage, type R2Storage } from './r2.js';
 import { adminMediaRoutes } from './media-routes.js';
 import type { ZernioSdkLike } from './zernio.js';
@@ -131,5 +132,6 @@ export function adminRoutes({ config, pool, auth, r2, zernioClient }: Services) 
   router.route('/memberships', adminMembershipsRoutes({ pool }));
   router.route('/members', adminMembersRoutes({ pool }));
   router.route('/events', adminEventsRoutes({ pool, r2: storage }));
+  router.route('/suggestions', adminSuggestionsRoutes({ pool, r2: storage }));
   return router;
 }
