@@ -18,6 +18,7 @@ import {
   type DbBreakfastRow,
   type MediaKeysPatch,
 } from './breakfasts-repository.js';
+import { resolveBibleVerseReference } from './bible-reference.js';
 import { createR2Storage, R2_FREE_QUOTA_BYTES, type R2Storage } from './r2.js';
 import {
   attachJobToBreakfast,
@@ -58,6 +59,7 @@ const createSchema = z.object({
   author: z.string().trim().max(120).optional(),
   scriptureRef: z.string().trim().max(160).optional(),
   scriptureText: z.string().trim().max(2000).optional(),
+  dailyVerseRef: z.string().trim().max(120).optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
   format: z.enum(formatValues).default('both'),
   status: z.enum(statusValues).default('draft'),
@@ -72,6 +74,17 @@ const updateSchema = createSchema.partial().extend({
   format: z.enum(formatValues).optional(),
   status: z.enum(statusValues).optional(),
 });
+
+function validateDailyVerseInput(raw?: string): { error?: string; normalized?: string } {
+  if (raw === undefined) return {};
+  const trimmed = raw.trim();
+  if (!trimmed) return { normalized: '' };
+  const resolved = resolveBibleVerseReference(trimmed);
+  if (!resolved) {
+    return { error: 'Référence de « Verset du jour » introuvable dans la Bible (ex. 2 Cor 5:17 ou Jean 3:16).' };
+  }
+  return { normalized: `${resolved.bookName} ${resolved.chapter}:${resolved.number}` };
+}
 
 function validateStatusAndPermissions(
   admin: Admin,
@@ -129,6 +142,7 @@ async function parseBreakfastPayload(c: { req: { header: (k: string) => string |
       ...(str('author') !== undefined ? { author: str('author') } : {}),
       ...(str('scriptureRef') !== undefined ? { scriptureRef: str('scriptureRef') } : {}),
       ...(str('scriptureText') !== undefined ? { scriptureText: str('scriptureText') } : {}),
+      ...(str('dailyVerseRef') !== undefined ? { dailyVerseRef: str('dailyVerseRef') } : {}),
       ...(tags !== undefined ? { tags } : {}),
       ...(str('format') !== undefined ? { format: str('format') } : {}),
       ...(str('status') !== undefined ? { status: str('status') } : {}),
@@ -309,6 +323,9 @@ export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { confi
     const input = parsed.data;
     const permission = validateStatusAndPermissions(admin, input.status, input.publishedOn, input.publishTime);
     if (permission) return c.json({ error: permission.message }, permission.status as 400 | 403);
+    const verseCheck = validateDailyVerseInput(input.dailyVerseRef);
+    if (verseCheck.error) return c.json({ error: verseCheck.error }, 400);
+    if (verseCheck.normalized !== undefined) input.dailyVerseRef = verseCheck.normalized;
     try {
       const { media: resolvedMedia, pendingJob } = await resolveVideoJobSelection(input.media, input.videoJobId);
       const { patch, compression } = await prepareMedia(storage, resolvedMedia, files);
@@ -351,6 +368,9 @@ export function adminBreakfastRoutes({ config, pool, r2, zernioClient }: { confi
     const parsed = updateSchema.safeParse(c.req.path.endsWith('/media') ? {} : payload);
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message }, 400);
     const input = parsed.data;
+    const verseCheck = validateDailyVerseInput(input.dailyVerseRef);
+    if (verseCheck.error) return c.json({ error: verseCheck.error }, 400);
+    if (verseCheck.normalized !== undefined) input.dailyVerseRef = verseCheck.normalized;
     const targetStatus = input.status ?? current.status;
     const targetPublishedOn = input.publishedOn !== undefined ? input.publishedOn : toIsoDate(current.published_on) ?? null;
     const targetPublishTime = input.publishTime ?? current.publish_time;
