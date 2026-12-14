@@ -7,13 +7,20 @@ import type { R2Storage } from './r2.js';
 import { ServiceUnavailableError } from './service-errors.js';
 import {
   CommunityDomainError,
+  deleteCommunityMessageByMemberOrModerator,
   findCommunityById,
   leaveCommunityOrCancelRequest,
+  listCommunityMembersForModerator,
   listMobileCommunities,
   listMobileMessagesForMember,
+  moderateCommunityMember,
+  pinCommunityMessageByModerator,
   postMobileMessageFromMember,
+  postMobileVoiceMessageFromMember,
   requestJoinCommunity,
+  serveCommunityMessageAudio,
   serveCommunityPhoto,
+  setCommunityReadOnlyByModerator,
   setMobileCommunityNotifications,
 } from './communities-repository.js';
 
@@ -141,6 +148,122 @@ export function mobileCommunityRoutes({
     try {
       const item = await postMobileMessageFromMember(pool, c.req.param('id'), c.get('userId')!, parsed.data.body);
       return c.json({ item }, 201);
+    } catch (error) {
+      return domainErrorResponse(c, error);
+    }
+  });
+
+  router.post('/:id/voice', async c => {
+    const body = await c.req.parseBody().catch(() => null);
+    const file = body?.audio;
+    if (!file || typeof file === 'string' || typeof (file as File).arrayBuffer !== 'function') {
+      return c.json({ error: 'Fichier audio manquant.' }, 400);
+    }
+    const audioFile = file as File;
+    const durationRaw = typeof body?.durationMs === 'string' ? Number.parseInt(body.durationMs, 10) : undefined;
+    const caption = typeof body?.caption === 'string' ? body.caption : undefined;
+    try {
+      const bytes = new Uint8Array(await audioFile.arrayBuffer());
+      const item = await postMobileVoiceMessageFromMember(
+        pool,
+        r2,
+        c.req.param('id'),
+        c.get('userId')!,
+        bytes,
+        audioFile.type || 'audio/mp4',
+        Number.isFinite(durationRaw) ? durationRaw : undefined,
+        caption,
+      );
+      return c.json({ item }, 201);
+    } catch (error) {
+      return domainErrorResponse(c, error);
+    }
+  });
+
+  router.on(['GET', 'HEAD'], '/:id/messages/:messageId/audio', async c => {
+    try {
+      // Vérifie d'abord que l'utilisateur est membre actif de la communauté.
+      await listMobileMessagesForMember(pool, c.req.param('id'), c.get('userId')!);
+      return (await serveCommunityMessageAudio(pool, r2, c.req.param('id'), c.req.param('messageId'), c.req.raw))
+        ?? c.json({ error: 'Message vocal introuvable.' }, 404);
+    } catch (error) {
+      return domainErrorResponse(c, error);
+    }
+  });
+
+  router.delete('/:id/messages/:messageId', async c => {
+    try {
+      const removed = await deleteCommunityMessageByMemberOrModerator(
+        pool,
+        r2,
+        c.req.param('id'),
+        c.get('userId')!,
+        c.req.param('messageId'),
+      );
+      if (!removed) return c.json({ error: 'Message introuvable.' }, 404);
+      return c.json({ deleted: true });
+    } catch (error) {
+      return domainErrorResponse(c, error);
+    }
+  });
+
+  router.patch('/:id/messages/:messageId/pin', async c => {
+    const parsed = z.object({ pinned: z.boolean() }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Paramètre invalide.' }, 400);
+    try {
+      const item = await pinCommunityMessageByModerator(
+        pool,
+        c.req.param('id'),
+        c.get('userId')!,
+        c.req.param('messageId'),
+        parsed.data.pinned,
+      );
+      return c.json({ item });
+    } catch (error) {
+      return domainErrorResponse(c, error);
+    }
+  });
+
+  router.get('/:id/members', async c => {
+    try {
+      return c.json(await listCommunityMembersForModerator(pool, c.req.param('id'), c.get('userId')!));
+    } catch (error) {
+      return domainErrorResponse(c, error);
+    }
+  });
+
+  router.patch('/:id/members/:targetUserId', async c => {
+    const parsed = z.object({
+      status: z.enum(['member', 'rejected', 'suspended']),
+      reason: z.string().trim().max(400).optional(),
+    }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Décision invalide.' }, 400);
+    try {
+      const item = await moderateCommunityMember(
+        pool,
+        c.req.param('id'),
+        c.get('userId')!,
+        c.req.param('targetUserId'),
+        parsed.data.status,
+        parsed.data.reason ?? '',
+      );
+      return c.json({ item });
+    } catch (error) {
+      return domainErrorResponse(c, error);
+    }
+  });
+
+  router.patch('/:id/settings', async c => {
+    const parsed = z.object({ readOnly: z.boolean() }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Paramètre invalide.' }, 400);
+    try {
+      const readOnly = await setCommunityReadOnlyByModerator(
+        pool,
+        c.req.param('id'),
+        c.get('userId')!,
+        parsed.data.readOnly,
+      );
+      return c.json({ readOnly });
     } catch (error) {
       return domainErrorResponse(c, error);
     }

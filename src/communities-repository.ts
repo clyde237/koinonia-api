@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Database } from './db.js';
 import { adminPermissions, type Admin } from './admin.js';
-import { classifyMedia, libraryItem, serveR2Image } from './media-library.js';
+import { classifyMedia, libraryItem, serveR2Audio, serveR2Image } from './media-library.js';
 import type { R2Storage } from './r2.js';
 
 export const COMMUNITY_CATEGORIES = [
@@ -118,9 +118,20 @@ export type CommunityMessageRecord = {
   senderRole: 'admin' | 'moderator' | 'member';
   avatarInitials: string;
   body: string;
+  audioUrl?: string;
+  audioDurationMs?: number;
+  pinnedAt?: string | null;
   createdAt: string;
   timeLabel: string;
   isMe?: boolean;
+};
+
+export type ModeratorMemberRecord = {
+  userId: string;
+  displayName: string;
+  status: MembershipStatus;
+  role: MemberCommunityRole;
+  createdAt: string;
 };
 
 export type MobileCommunityRecord = {
@@ -642,14 +653,49 @@ export async function setPlatformMemberStatus(
   return (res.rowCount ?? 0) > 0;
 }
 
+function mapCommunityMessageRow(
+  row: Record<string, unknown>,
+  viewerUserId?: string,
+  isAdminView = false,
+): CommunityMessageRecord {
+  const id = String(row.id);
+  const communityId = String(row.community_id);
+  const senderName = String(row.sender_name);
+  const audioKey = typeof row.audio_key === 'string' && row.audio_key ? row.audio_key : null;
+  const audioDurationMs = typeof row.audio_duration_ms === 'number' ? row.audio_duration_ms : undefined;
+  const pinnedAt = row.pinned_at ? toIsoString(row.pinned_at as string | Date) : null;
+
+  return {
+    id,
+    communityId,
+    senderName,
+    senderRole: (row.sender_role as CommunityMessageRecord['senderRole']) ?? 'member',
+    avatarInitials: computeInitials(senderName),
+    body: String(row.body ?? ''),
+    ...(audioKey
+      ? {
+          audioUrl: isAdminView
+            ? `/api/admin/communities/${encodeURIComponent(communityId)}/messages/${encodeURIComponent(id)}/audio`
+            : `/api/communities/${encodeURIComponent(communityId)}/messages/${encodeURIComponent(id)}/audio`,
+        }
+      : {}),
+    ...(audioDurationMs !== undefined ? { audioDurationMs } : {}),
+    ...(pinnedAt ? { pinnedAt } : {}),
+    createdAt: toIsoString(row.created_at as string | Date),
+    timeLabel: formatTimeLabel(row.created_at as string | Date),
+    ...(viewerUserId ? { isMe: row.sender_user_id === viewerUserId } : {}),
+  };
+}
+
 export async function listCommunityMessages(
   pool: Database,
   communityId: string,
   viewerUserId?: string,
   limit = 100,
+  isAdminView = false,
 ): Promise<CommunityMessageRecord[]> {
   const res = await pool.query(
-    `SELECT id, community_id, sender_user_id, sender_name, sender_role, body, created_at
+    `SELECT id, community_id, sender_user_id, sender_name, sender_role, body, audio_key, audio_duration_ms, pinned_at, created_at
      FROM koinonia_community_messages
      WHERE community_id = $1
      ORDER BY created_at DESC
@@ -657,17 +703,7 @@ export async function listCommunityMessages(
     [communityId, limit],
     { retryRead: true },
   );
-  return res.rows.reverse().map(row => ({
-    id: String(row.id),
-    communityId: String(row.community_id),
-    senderName: String(row.sender_name),
-    senderRole: (row.sender_role as CommunityMessageRecord['senderRole']) ?? 'member',
-    avatarInitials: computeInitials(String(row.sender_name)),
-    body: String(row.body),
-    createdAt: toIsoString(row.created_at as string | Date),
-    timeLabel: formatTimeLabel(row.created_at as string | Date),
-    ...(viewerUserId ? { isMe: row.sender_user_id === viewerUserId } : {}),
-  }));
+  return res.rows.reverse().map(row => mapCommunityMessageRow(row, viewerUserId, isAdminView));
 }
 
 export async function postAdminCommunityMessage(
@@ -907,15 +943,248 @@ export async function postMobileMessageFromMember(
     [community.id, userId],
   );
   const msg = inserted.rows[0]!;
+  return mapCommunityMessageRow({ ...msg, sender_user_id: userId }, userId);
+}
+
+const VOICE_MIME_TO_EXT: Record<string, string> = {
+  'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/ogg': 'ogg',
+  'audio/webm': 'webm',
+};
+const MAX_VOICE_BYTES = 10 * 1024 * 1024;
+
+export async function postMobileVoiceMessageFromMember(
+  pool: Database,
+  r2: R2Storage | null,
+  communityId: string,
+  userId: string,
+  bytes: Uint8Array,
+  rawMimeType: string,
+  durationMs?: number,
+  caption?: string,
+): Promise<CommunityMessageRecord> {
+  const { community, membership } = await assertMobileMemberAccess(pool, communityId, userId);
+  if (community.read_only && membership.role !== 'moderator') {
+    throw new CommunityDomainError('Seuls les responsables ou animateurs peuvent publier dans cette communauté.', 403);
+  }
+  if (!r2) {
+    throw new CommunityDomainError('Le stockage des messages vocaux n’est pas configuré.', 503);
+  }
+  if (!bytes.byteLength || bytes.byteLength > MAX_VOICE_BYTES) {
+    throw new CommunityDomainError('Message vocal invalide ou supérieur à 10 Mo.', 400);
+  }
+  const normalizedMime = rawMimeType.split(';')[0]?.trim().toLowerCase() || 'audio/mp4';
+  const ext = VOICE_MIME_TO_EXT[normalizedMime] ?? 'm4a';
+  const storedMime = VOICE_MIME_TO_EXT[normalizedMime] ? normalizedMime : 'audio/mp4';
+
+  const profile = await pool.query(
+    'SELECT display_name, email FROM koinonia_profiles WHERE user_id = $1',
+    [userId],
+    { retryRead: true },
+  );
+  const row = profile.rows[0];
+  const senderName = String(row?.display_name ?? '').trim()
+    || String(row?.email ?? '').split('@')[0]
+    || 'Membre Koinonia';
+  const senderRole = membership.role === 'moderator' ? 'moderator' : 'member';
+  const id = randomUUID();
+  const audioKey = `community-voices/${community.id}/${id}.${ext}`;
+  await r2.uploadBuffer(audioKey, bytes, storedMime);
+
+  const safeDuration =
+    typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
+      ? Math.round(durationMs)
+      : null;
+  const body = caption?.trim() || 'Message vocal';
+
+  const inserted = await pool.query(
+    `INSERT INTO koinonia_community_messages
+       (id, community_id, sender_user_id, sender_name, sender_role, body, audio_key, audio_duration_ms, audio_mime)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     RETURNING id, community_id, sender_name, sender_role, body, audio_key, audio_duration_ms, pinned_at, created_at`,
+    [id, community.id, userId, senderName, senderRole, body, audioKey, safeDuration, storedMime],
+  );
+  await pool.query(
+    'UPDATE koinonia_community_members SET last_read_at = now() WHERE community_id = $1 AND user_id = $2',
+    [community.id, userId],
+  );
+  return mapCommunityMessageRow({ ...inserted.rows[0]!, sender_user_id: userId }, userId);
+}
+
+export async function serveCommunityMessageAudio(
+  pool: Database,
+  r2: R2Storage | null,
+  communityId: string,
+  messageId: string,
+  request: Request,
+): Promise<Response | undefined> {
+  const res = await pool.query(
+    'SELECT audio_key, audio_mime FROM koinonia_community_messages WHERE community_id = $1 AND id = $2',
+    [communityId.trim().toLowerCase(), messageId],
+    { retryRead: true },
+  );
+  const row = res.rows[0];
+  if (!row?.audio_key) return undefined;
+  return serveR2Audio(request, r2, String(row.audio_key), row.audio_mime ? String(row.audio_mime) : null);
+}
+
+async function assertMobileModeratorAccess(pool: Database, communityId: string, userId: string) {
+  const access = await assertMobileMemberAccess(pool, communityId, userId);
+  if (access.membership.role !== 'moderator') {
+    throw new CommunityDomainError('Action réservée aux animateurs du groupe.', 403);
+  }
+  return access;
+}
+
+export async function listCommunityMembersForModerator(
+  pool: Database,
+  communityId: string,
+  moderatorUserId: string,
+): Promise<{ readOnly: boolean; members: ModeratorMemberRecord[] }> {
+  const { community } = await assertMobileModeratorAccess(pool, communityId, moderatorUserId);
+  const res = await pool.query(
+    `SELECT cm.user_id, cm.status, cm.role, cm.created_at,
+            COALESCE(NULLIF(TRIM(p.display_name), ''), SPLIT_PART(p.email, '@', 1), 'Membre Koinonia') AS display_name
+     FROM koinonia_community_members cm
+     LEFT JOIN koinonia_profiles p ON p.user_id = cm.user_id
+     WHERE cm.community_id = $1
+       AND cm.status IN ('pending', 'member')
+     ORDER BY CASE cm.status WHEN 'pending' THEN 0 ELSE 1 END,
+              CASE cm.role WHEN 'moderator' THEN 0 ELSE 1 END,
+              cm.created_at ASC`,
+    [community.id],
+    { retryRead: true },
+  );
   return {
-    id: String(msg.id),
-    communityId: String(msg.community_id),
-    senderName: String(msg.sender_name),
-    senderRole,
-    avatarInitials: computeInitials(String(msg.sender_name)),
-    body: String(msg.body),
-    createdAt: toIsoString(msg.created_at as string | Date),
-    timeLabel: formatTimeLabel(msg.created_at as string | Date),
-    isMe: true,
+    readOnly: Boolean(community.read_only),
+    members: res.rows.map(row => ({
+      userId: String(row.user_id),
+      displayName: String(row.display_name),
+      status: row.status as MembershipStatus,
+      role: row.role === 'moderator' ? 'moderator' : 'member',
+      createdAt: toIsoString(row.created_at as string | Date),
+    })),
   };
+}
+
+export async function moderateCommunityMember(
+  pool: Database,
+  communityId: string,
+  moderatorUserId: string,
+  targetUserId: string,
+  status: 'member' | 'rejected' | 'suspended',
+  reason = '',
+): Promise<ModeratorMemberRecord> {
+  const { community } = await assertMobileModeratorAccess(pool, communityId, moderatorUserId);
+  if (targetUserId === moderatorUserId) {
+    throw new CommunityDomainError('Vous ne pouvez pas modifier votre propre statut depuis la modération.', 400);
+  }
+  const existing = await pool.query(
+    'SELECT status, role FROM koinonia_community_members WHERE community_id = $1 AND user_id = $2',
+    [community.id, targetUserId],
+    { retryRead: true },
+  );
+  const target = existing.rows[0] as { status: MembershipStatus; role: MemberCommunityRole } | undefined;
+  if (!target) {
+    throw new CommunityDomainError('Membre introuvable dans cette communauté.', 404);
+  }
+  if (target.role === 'moderator') {
+    throw new CommunityDomainError('Vous ne pouvez pas modérer un autre animateur.', 403);
+  }
+  const res = await pool.query(
+    `UPDATE koinonia_community_members
+     SET status = $3, decision_reason = $4, decided_at = now(), updated_at = now()
+     WHERE community_id = $1 AND user_id = $2
+     RETURNING user_id, status, role, created_at`,
+    [community.id, targetUserId, status, reason.trim()],
+  );
+  const prof = await pool.query(
+    `SELECT COALESCE(NULLIF(TRIM(display_name), ''), SPLIT_PART(email, '@', 1), 'Membre Koinonia') AS display_name
+     FROM koinonia_profiles WHERE user_id = $1`,
+    [targetUserId],
+    { retryRead: true },
+  );
+  const updated = res.rows[0]!;
+  return {
+    userId: String(updated.user_id),
+    displayName: String(prof.rows[0]?.display_name ?? 'Membre Koinonia'),
+    status: updated.status as MembershipStatus,
+    role: updated.role === 'moderator' ? 'moderator' : 'member',
+    createdAt: toIsoString(updated.created_at as string | Date),
+  };
+}
+
+export async function setCommunityReadOnlyByModerator(
+  pool: Database,
+  communityId: string,
+  moderatorUserId: string,
+  readOnly: boolean,
+): Promise<boolean> {
+  const { community } = await assertMobileModeratorAccess(pool, communityId, moderatorUserId);
+  await pool.query(
+    'UPDATE koinonia_communities SET read_only = $2, updated_at = now() WHERE id = $1',
+    [community.id, readOnly],
+  );
+  return readOnly;
+}
+
+export async function deleteCommunityMessageByMemberOrModerator(
+  pool: Database,
+  r2: R2Storage | null,
+  communityId: string,
+  userId: string,
+  messageId: string,
+): Promise<boolean> {
+  const { community, membership } = await assertMobileMemberAccess(pool, communityId, userId);
+  const existing = await pool.query(
+    'SELECT id, sender_user_id, audio_key FROM koinonia_community_messages WHERE community_id = $1 AND id = $2',
+    [community.id, messageId],
+    { retryRead: true },
+  );
+  const msg = existing.rows[0];
+  if (!msg) return false;
+  if (membership.role !== 'moderator' && msg.sender_user_id !== userId) {
+    throw new CommunityDomainError('Seuls les animateurs peuvent supprimer le message d’un autre membre.', 403);
+  }
+  await pool.query(
+    'DELETE FROM koinonia_community_messages WHERE community_id = $1 AND id = $2',
+    [community.id, messageId],
+  );
+  if (msg.audio_key && r2) {
+    await r2.deleteKeys([String(msg.audio_key)]).catch(() => {});
+  }
+  return true;
+}
+
+export async function pinCommunityMessageByModerator(
+  pool: Database,
+  communityId: string,
+  moderatorUserId: string,
+  messageId: string,
+  pinned: boolean,
+): Promise<CommunityMessageRecord> {
+  const { community } = await assertMobileModeratorAccess(pool, communityId, moderatorUserId);
+  if (pinned) {
+    await pool.query(
+      'UPDATE koinonia_community_messages SET pinned_at = NULL, pinned_by = NULL WHERE community_id = $1 AND pinned_at IS NOT NULL',
+      [community.id],
+    );
+  }
+  const res = await pool.query(
+    `UPDATE koinonia_community_messages
+     SET pinned_at = CASE WHEN $3 THEN now() ELSE NULL END,
+         pinned_by = CASE WHEN $3 THEN $4 ELSE NULL END
+     WHERE community_id = $1 AND id = $2
+     RETURNING id, community_id, sender_user_id, sender_name, sender_role, body, audio_key, audio_duration_ms, pinned_at, created_at`,
+    [community.id, messageId, pinned, moderatorUserId],
+  );
+  if (!res.rows[0]) {
+    throw new CommunityDomainError('Message introuvable.', 404);
+  }
+  return mapCommunityMessageRow(res.rows[0], moderatorUserId);
 }
