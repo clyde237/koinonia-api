@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Database } from './db.js';
 import { wakeBreakfastNotifications } from './breakfast-notifications.js';
+import { resolveBibleVerseReference } from './bible-reference.js';
 import type { R2Storage } from './r2.js';
 import type { BreakfastFormat, BreakfastItem } from './breakfasts.js';
 
@@ -15,6 +16,7 @@ export type DbBreakfastRow = {
   author: string;
   scripture_ref: string;
   scripture_text: string;
+  daily_verse_ref?: string;
   tags: string[];
   format: BreakfastFormat;
   status: BreakfastStatus;
@@ -77,6 +79,7 @@ export type BreakfastWriteInput = {
   author?: string;
   scriptureRef?: string;
   scriptureText?: string;
+  dailyVerseRef?: string;
   tags?: string[];
   format: BreakfastFormat;
   status: BreakfastStatus;
@@ -177,6 +180,9 @@ export function dbRowToBreakfastItem(row: DbBreakfastRow, baseUrl: string): Brea
   const version = encodeURIComponent(String(new Date(row.updated_at).getTime()));
   const durationSeconds = Number(row.duration_seconds ?? 0);
 
+  const dailyVerseRef = (row.daily_verse_ref ?? '').trim();
+  const resolvedDailyVerse = dailyVerseRef ? resolveBibleVerseReference(dailyVerseRef) : null;
+
   return {
     id: row.id,
     title: row.title,
@@ -187,6 +193,8 @@ export function dbRowToBreakfastItem(row: DbBreakfastRow, baseUrl: string): Brea
     format: row.format,
     scriptureRef: row.scripture_ref,
     scriptureText: row.scripture_text,
+    ...(dailyVerseRef ? { dailyVerseRef } : {}),
+    ...(resolvedDailyVerse ? { dailyVerse: resolvedDailyVerse } : {}),
     author: row.author || 'Koinonia',
     tags: Array.isArray(row.tags) ? row.tags : [],
     summary: row.summary,
@@ -235,7 +243,7 @@ const COLUMNS = `
   id, title, summary, body, prayer, author, scripture_ref, scripture_text, tags,
   format, status, published_on::text AS published_on, publish_time, duration_seconds,
   video_key, audio_key, pdf_key, thumbnail_key, cover_key,
-  video_size_bytes, video_original_bytes, created_by, updated_by, created_at, updated_at, updated_at::text AS revision
+  video_size_bytes, video_original_bytes, daily_verse_ref, created_by, updated_by, created_at, updated_at, updated_at::text AS revision
 `;
 
 const promotionListeners = new Set<(rows: DbBreakfastRow[], pool: unknown) => void | Promise<void>>();
@@ -430,9 +438,9 @@ export async function insertBreakfast(
     `INSERT INTO koinonia_breakfasts (
       id, title, summary, body, prayer, author, scripture_ref, scripture_text, tags,
       format, status, published_on, publish_time, duration_seconds, created_by, updated_by,
-      video_key, audio_key, pdf_key, thumbnail_key, cover_key, video_size_bytes, video_original_bytes
+      video_key, audio_key, pdf_key, thumbnail_key, cover_key, video_size_bytes, video_original_bytes, daily_verse_ref
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15,
-      $16, $17, $18, $19, $20, $21, $22)
+      $16, $17, $18, $19, $20, $21, $22, $23)
     RETURNING ${COLUMNS}`,
     [
       id,
@@ -452,6 +460,7 @@ export async function insertBreakfast(
       adminUserId,
       media.videoKey ?? null, media.audioKey ?? null, media.pdfKey ?? null, media.thumbnailKey ?? null, media.coverKey ?? null,
       media.videoSizeBytes ?? 0, media.videoOriginalBytes ?? 0,
+      (input.dailyVerseRef ?? '').trim(),
     ],
   );
   return res.rows[0] as DbBreakfastRow;
@@ -485,7 +494,7 @@ export async function updateBreakfast(
       duration_seconds = $14,
       updated_by = $15,
       video_key = $16, audio_key = $17, pdf_key = $18, thumbnail_key = $19, cover_key = $20,
-      video_size_bytes = $21, video_original_bytes = $22,
+      video_size_bytes = $21, video_original_bytes = $22, daily_verse_ref = $24,
       updated_at = now()
     WHERE id = $1 AND updated_at = $23
     RETURNING ${COLUMNS}`,
@@ -513,6 +522,7 @@ export async function updateBreakfast(
       media.videoSizeBytes ?? current.video_size_bytes,
       media.videoOriginalBytes ?? current.video_original_bytes,
       current.revision ?? current.updated_at,
+      input.dailyVerseRef !== undefined ? input.dailyVerseRef.trim() : (current.daily_verse_ref ?? ''),
     ],
   );
   return res.rows[0] as DbBreakfastRow | undefined;

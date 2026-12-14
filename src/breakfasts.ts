@@ -10,6 +10,17 @@ export type BreakfastItem = {
   format: BreakfastFormat;
   scriptureRef: string;
   scriptureText: string;
+  dailyVerseRef?: string;
+  dailyVerse?: {
+    id?: number;
+    bookId: string;
+    chapter: number;
+    number: number;
+    text: string;
+    bookName: string;
+    bookAbbr?: string;
+    testament?: 'AT' | 'NT';
+  };
   author: string;
   tags: string[];
   summary: string;
