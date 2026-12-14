@@ -60,6 +60,7 @@ function derivativeKeys(videoKey: string) {
 export function libraryItem(object: { key: string; size: number; modifiedAt?: string }) {
   const format = classifyMedia(object.key);
   if (!format || object.key.startsWith('library/previews/') || object.key.startsWith('suggestions/') ||
+      object.key.startsWith('community-voices/') ||
       (/^(?:library\/video\/[^/]+\/_frame|breakfasts\/[^/]+\/thumbnail)\.jpg$/i).test(object.key)) return undefined;
   const legacy = /^breakfasts\/([^/]+)\/(?:video|audio|cover|document)(\.[a-z0-9]+)$/i.exec(object.key);
   const name = legacy ? `${legacy[1].replaceAll('-', ' ')}${legacy[2]}` : basename(object.key);
@@ -453,5 +454,35 @@ export async function serveR2Image(
   return new Response(null, {
     status: 302,
     headers: { Location: signed, 'Cache-Control': options.private ? 'no-store' : 'public, max-age=300' },
+  });
+}
+
+/** Sert un fichier audio privé (ex. note vocale) en HEAD ou redirection signée R2. */
+export async function serveR2Audio(
+  request: Request,
+  storage: R2Storage | null,
+  audioKey: string | null,
+  mimeType: string | null = null,
+): Promise<Response | undefined> {
+  if (!audioKey || !storage) return undefined;
+  const meta = await storage.headObject(audioKey);
+  if (!meta) return undefined;
+  const contentType = mimeType || meta.contentType || 'audio/mp4';
+
+  const headers = new Headers({
+    'Content-Type': contentType,
+    'Content-Length': String(meta.size),
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+  });
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+
+  const signed = await storage.getSignedMediaUrl(audioKey, {
+    contentType,
+    private: true,
+  });
+  return new Response(null, {
+    status: 302,
+    headers: { Location: signed, 'Cache-Control': 'no-store' },
   });
 }

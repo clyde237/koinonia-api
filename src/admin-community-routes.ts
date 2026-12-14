@@ -22,6 +22,7 @@ import {
   postAdminCommunityMessage,
   removeMemberFromCommunity,
   resolveCommunityPhotoKey,
+  serveCommunityMessageAudio,
   serveCommunityPhoto,
   setMemberCommunityRole,
   setPlatformMemberStatus,
@@ -236,7 +237,14 @@ export function adminCommunitiesRoutes({ pool, r2 = null }: { pool: Database; r2
   router.get('/:id/messages', async c => {
     const scoped = await requireScope(c);
     if ('error' in scoped) return scoped.error;
-    return c.json(await listCommunityMessages(pool, scoped.current.id));
+    return c.json(await listCommunityMessages(pool, scoped.current.id, undefined, 100, true));
+  });
+
+  router.on(['GET', 'HEAD'], '/:id/messages/:messageId/audio', async c => {
+    const scoped = await requireScope(c);
+    if ('error' in scoped) return scoped.error;
+    return (await serveCommunityMessageAudio(pool, r2, scoped.current.id, c.req.param('messageId'), c.req.raw))
+      ?? c.json({ error: 'Message vocal introuvable.' }, 404);
   });
 
   router.post('/:id/messages', async c => {

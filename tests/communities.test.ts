@@ -27,7 +27,10 @@ type MemMember = {
 };
 type MemMessage = {
   id: string; community_id: string; sender_user_id: string | null; sender_admin_id: string | null;
-  sender_name: string; sender_role: 'admin' | 'moderator' | 'member'; body: string; created_at: Date;
+  sender_name: string; sender_role: 'admin' | 'moderator' | 'member'; body: string;
+  audio_key?: string | null; audio_duration_ms?: number | null; audio_mime?: string | null;
+  pinned_at?: Date | null; pinned_by?: string | null;
+  created_at: Date;
 };
 
 function createCommunityFixture() {
@@ -90,6 +93,12 @@ function createCommunityFixture() {
         };
         communities.set(id, row);
         return { rows: [row], rowCount: 1 };
+      }
+
+      if (n.startsWith('UPDATE koinonia_communities SET read_only = $2')) {
+        const c = communities.get(String(params[0]));
+        if (c) c.read_only = Boolean(params[1]);
+        return { rows: [], rowCount: c ? 1 : 0 };
       }
 
       if (n.startsWith('UPDATE koinonia_communities SET')) {
@@ -342,18 +351,75 @@ function createCommunityFixture() {
         return { rows };
       }
 
+      if (n.startsWith('SELECT id, sender_user_id, audio_key FROM koinonia_community_messages')) {
+        const msg = messages.find(x => x.community_id === params[0] && x.id === params[1]);
+        return { rows: msg ? [msg] : [] };
+      }
+
+      if (n.startsWith('SELECT audio_key, audio_mime FROM koinonia_community_messages')) {
+        const msg = messages.find(x => x.community_id === params[0] && x.id === params[1]);
+        return { rows: msg ? [{ audio_key: msg.audio_key ?? null, audio_mime: msg.audio_mime ?? null }] : [] };
+      }
+
+      if (n.startsWith('UPDATE koinonia_community_messages SET pinned_at = NULL')) {
+        for (const m of messages) {
+          if (m.community_id === params[0]) { m.pinned_at = null; m.pinned_by = null; }
+        }
+        return { rows: [], rowCount: 1 };
+      }
+
+      if (n.startsWith('UPDATE koinonia_community_messages SET pinned_at = CASE')) {
+        const msg = messages.find(x => x.community_id === params[0] && x.id === params[1]);
+        if (!msg) return { rows: [], rowCount: 0 };
+        const pinned = Boolean(params[2]);
+        msg.pinned_at = pinned ? new Date() : null;
+        msg.pinned_by = pinned ? String(params[3]) : null;
+        return { rows: [msg], rowCount: 1 };
+      }
+
       if (n.startsWith('INSERT INTO koinonia_community_messages')) {
         const now = new Date();
         let msg: MemMessage;
         if (n.includes("sender_role, body) VALUES ($1, $2, $3, $4, 'admin', $5)")) {
           const [id, community_id, sender_admin_id, sender_name, body] = params as [string, string, string, string, string];
-          msg = { id, community_id, sender_user_id: null, sender_admin_id, sender_name, sender_role: 'admin', body, created_at: now };
+          msg = { id, community_id, sender_user_id: null, sender_admin_id, sender_name, sender_role: 'admin', body, audio_key: null, audio_duration_ms: null, pinned_at: null, created_at: now };
+        } else if (n.includes('audio_key, audio_duration_ms, audio_mime')) {
+          const [id, community_id, sender_user_id, sender_name, sender_role, body, audio_key, audio_duration_ms, audio_mime] = params as [string, string, string, string, 'member' | 'moderator', string, string, number | null, string];
+          msg = { id, community_id, sender_user_id, sender_admin_id: null, sender_name, sender_role, body, audio_key, audio_duration_ms, audio_mime, pinned_at: null, created_at: now };
         } else {
           const [id, community_id, sender_user_id, sender_name, sender_role, body] = params as [string, string, string, string, 'member' | 'moderator', string];
-          msg = { id, community_id, sender_user_id, sender_admin_id: null, sender_name, sender_role, body, created_at: now };
+          msg = { id, community_id, sender_user_id, sender_admin_id: null, sender_name, sender_role, body, audio_key: null, audio_duration_ms: null, pinned_at: null, created_at: now };
         }
         messages.push(msg);
         return { rows: [msg], rowCount: 1 };
+      }
+
+      if (n.startsWith('SELECT cm.user_id, cm.status, cm.role, cm.created_at')) {
+        const cid = String(params[0]);
+        const rows = members
+          .filter(x => x.community_id === cid && (x.status === 'pending' || x.status === 'member'))
+          .map(x => ({
+            user_id: x.user_id,
+            status: x.status,
+            role: x.role,
+            created_at: x.created_at,
+            display_name: profiles.get(x.user_id)?.display_name || 'Membre Koinonia',
+          }));
+        return { rows };
+      }
+
+      if (n.startsWith('UPDATE koinonia_community_members SET status = $3, decision_reason = $4, decided_at = now()')) {
+        const m = members.find(x => x.community_id === params[0] && x.user_id === params[1]);
+        if (!m) return { rows: [], rowCount: 0 };
+        m.status = params[2] as MembershipStatus;
+        m.decision_reason = String(params[3] ?? '');
+        m.decided_at = new Date();
+        return { rows: [m], rowCount: 1 };
+      }
+
+      if (n.startsWith('SELECT COALESCE(NULLIF(TRIM(display_name)')) {
+        const p = profiles.get(String(params[0]));
+        return { rows: [{ display_name: p?.display_name || 'Membre Koinonia' }] };
       }
 
       if (n.startsWith('DELETE FROM koinonia_community_messages')) {
@@ -626,4 +692,98 @@ test('Community optional profile photo via R2 and circle preset/hex color select
   assert.equal(cleared.photoUrl, undefined);
   assert.equal(cleared.color, 'rose');
   assert.equal((await app.request(`/api/communities/${item.id}/photo`)).status, 404);
+});
+
+test('Mobile moderator powers (members, readOnly, pin, delete) and voice message upload/streaming', async () => {
+  const { libraryItem } = await import('../src/media-library.js');
+  assert.equal(libraryItem({ key: 'community-voices/c1/msg1.m4a', size: 4096 }), undefined);
+
+  const { app, setAdmin, setMobile } = createCommunityFixture();
+  const adminHeaders = { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' };
+  const mobileHeaders = { Authorization: 'Bearer valid', 'X-Koinonia-Client': 'mobile', 'Content-Type': 'application/json' };
+
+  setAdmin('admin-1');
+  const created = await (await app.request('/api/admin/communities', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ name: 'Intercession Matinale', category: 'Prière', color: 'mint' }),
+  })).json();
+  const cid = created.item.id;
+
+  // mobile-1 devient animateur, mobile-2 demande à rejoindre (pending)
+  setMobile('mobile-1');
+  await app.request(`/api/communities/${cid}/join`, { method: 'POST', headers: mobileHeaders });
+  await app.request(`/api/admin/memberships/${cid}/mobile-1`, {
+    method: 'PATCH', headers: adminHeaders, body: JSON.stringify({ status: 'member' }),
+  });
+  await app.request(`/api/admin/communities/${cid}/members/mobile-1`, {
+    method: 'PATCH', headers: adminHeaders, body: JSON.stringify({ role: 'moderator' }),
+  });
+
+  setMobile('mobile-2');
+  await app.request(`/api/communities/${cid}/join`, { method: 'POST', headers: mobileHeaders });
+
+  // Un membre en attente ou standard ne peut pas modérer
+  assert.equal((await app.request(`/api/communities/${cid}/members`, { headers: mobileHeaders })).status, 403);
+
+  // L'animateur mobile-1 voit la liste des membres + demandes et valide mobile-2
+  setMobile('mobile-1');
+  const membersRes = await (await app.request(`/api/communities/${cid}/members`, { headers: mobileHeaders })).json();
+  assert.equal(membersRes.readOnly, false);
+  assert.equal(membersRes.members.some((m: { userId: string; status: string }) => m.userId === 'mobile-2' && m.status === 'pending'), true);
+
+  const approveRes = await app.request(`/api/communities/${cid}/members/mobile-2`, {
+    method: 'PATCH', headers: mobileHeaders, body: JSON.stringify({ status: 'member' }),
+  });
+  assert.equal(approveRes.status, 200);
+
+  // L'animateur active le mode lecture seule depuis l'app
+  const roRes = await app.request(`/api/communities/${cid}/settings`, {
+    method: 'PATCH', headers: mobileHeaders, body: JSON.stringify({ readOnly: true }),
+  });
+  assert.equal(roRes.status, 200);
+  assert.equal((await roRes.json()).readOnly, true);
+
+  // mobile-2 (membre standard) est bloqué en lecture seule, puis on repasse en ouvert
+  setMobile('mobile-2');
+  assert.equal((await app.request(`/api/communities/${cid}/messages`, {
+    method: 'POST', headers: mobileHeaders, body: JSON.stringify({ body: 'Test' }),
+  })).status, 403);
+
+  setMobile('mobile-1');
+  await app.request(`/api/communities/${cid}/settings`, {
+    method: 'PATCH', headers: mobileHeaders, body: JSON.stringify({ readOnly: false }),
+  });
+
+  // mobile-2 envoie un message vocal multipart
+  setMobile('mobile-2');
+  const form = new FormData();
+  form.append('audio', new Blob([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112])], { type: 'audio/mp4' }), 'voice.m4a');
+  form.append('durationMs', '4500');
+  const voiceRes = await app.request(`/api/communities/${cid}/voice`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer valid', 'X-Koinonia-Client': 'mobile' },
+    body: form,
+  });
+  assert.equal(voiceRes.status, 201);
+  const { item: voiceMsg } = await voiceRes.json();
+  assert.ok(voiceMsg.audioUrl);
+  assert.equal(voiceMsg.audioDurationMs, 4500);
+
+  // L'audio est accessible sur mobile et en admin (HEAD 200 + GET 302)
+  assert.equal((await app.request(voiceMsg.audioUrl, { headers: { Authorization: 'Bearer valid' } })).status, 302);
+  assert.equal((await app.request(`/api/admin/communities/${cid}/messages/${voiceMsg.id}/audio`)).status, 302);
+
+  // L'animateur peut épingler puis supprimer le message de mobile-2
+  setMobile('mobile-1');
+  const pinRes = await app.request(`/api/communities/${cid}/messages/${voiceMsg.id}/pin`, {
+    method: 'PATCH', headers: mobileHeaders, body: JSON.stringify({ pinned: true }),
+  });
+  assert.equal(pinRes.status, 200);
+  assert.ok((await pinRes.json()).item.pinnedAt);
+
+  const delRes = await app.request(`/api/communities/${cid}/messages/${voiceMsg.id}`, {
+    method: 'DELETE', headers: mobileHeaders,
+  });
+  assert.equal(delRes.status, 200);
 });
