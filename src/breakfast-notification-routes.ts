@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type { Database } from './db.js';
 
@@ -6,19 +6,31 @@ const deviceSchema = z.object({
   token: z.string().max(180).regex(/^(?:Expo|Exponent)PushToken\[[A-Za-z0-9_-]+\]$/),
 }).strict();
 
+async function handleNotificationPreferencePatch(
+  c: Context<{ Variables: { userId: string } }>,
+  pool: Database,
+  preferenceKey: 'breakfastNotifications' | 'communityNotifications',
+) {
+  const data = z.object({ enabled: z.boolean() }).strict().safeParse(await c.req.json().catch(() => null));
+  if (!data.success) return c.json({ error: 'Préférence invalide.' }, 400);
+  const result = await pool.query(
+    `UPDATE koinonia_profiles SET data = data || jsonb_build_object('${preferenceKey}', $2::boolean), updated_at = now() WHERE user_id = $1`,
+    [c.get('userId'), data.data.enabled],
+  );
+  if (!result.rowCount) return c.json({ error: 'Profil introuvable.' }, 404);
+  return c.json({ enabled: data.data.enabled });
+}
+
+export function communityNotificationRoutes(pool: Database) {
+  const app = new Hono<{ Variables: { userId: string } }>();
+  app.patch('/preference', c => handleNotificationPreferencePatch(c, pool, 'communityNotifications'));
+  return app;
+}
+
 export function breakfastNotificationRoutes(pool: Database) {
   const app = new Hono<{ Variables: { userId: string } }>();
 
-  app.patch('/preference', async c => {
-    const data = z.object({ enabled: z.boolean() }).strict().safeParse(await c.req.json().catch(() => null));
-    if (!data.success) return c.json({ error: 'Préférence invalide.' }, 400);
-    const result = await pool.query(
-      'UPDATE koinonia_profiles SET data = data || jsonb_build_object(\'breakfastNotifications\', $2::boolean), updated_at = now() WHERE user_id = $1',
-      [c.get('userId'), data.data.enabled],
-    );
-    if (!result.rowCount) return c.json({ error: 'Profil introuvable.' }, 404);
-    return c.json({ enabled: data.data.enabled });
-  });
+  app.patch('/preference', c => handleNotificationPreferencePatch(c, pool, 'breakfastNotifications'));
 
   app.put('/device', async c => {
     const data = deviceSchema.safeParse(await c.req.json().catch(() => null));
