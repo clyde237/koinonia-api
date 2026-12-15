@@ -789,3 +789,10 @@ test('Mobile moderator powers (members, readOnly, pin, delete) and voice message
   });
   assert.equal(delRes.status, 200);
 });
+
+test('migration 015 wraps multi-statement DDL in DO block for Neon prepared execution', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const sql = await readFile(new URL('../migrations/015_community_voice_and_moderation.sql', import.meta.url), 'utf8');
+  assert.match(sql, /^\s*(?:--.*\n)*\s*DO\s+\$\$/i);
+  assert.match(sql, /END\s+\$\$;\s*$/i);
+});
