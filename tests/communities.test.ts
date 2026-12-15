@@ -755,10 +755,12 @@ test('Mobile moderator powers (members, readOnly, pin, delete) and voice message
     method: 'PATCH', headers: mobileHeaders, body: JSON.stringify({ readOnly: false }),
   });
 
-  // mobile-2 envoie un message vocal multipart
+  // mobile-2 envoie un message vocal multipart (> 3 Mo supporté jusqu'à 10 Mo)
   setMobile('mobile-2');
   const form = new FormData();
-  form.append('audio', new Blob([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112])], { type: 'audio/mp4' }), 'voice.m4a');
+  const largeVoice = new Uint8Array(4 * 1024 * 1024);
+  largeVoice.set([0, 0, 0, 24, 102, 116, 121, 112]);
+  form.append('audio', new Blob([largeVoice], { type: 'audio/mp4' }), 'voice.m4a');
   form.append('durationMs', '4500');
   const voiceRes = await app.request(`/api/communities/${cid}/voice`, {
     method: 'POST',
