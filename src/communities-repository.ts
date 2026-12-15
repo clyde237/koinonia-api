@@ -3,6 +3,7 @@ import type { Database } from './db.js';
 import { adminPermissions, type Admin } from './admin.js';
 import { classifyMedia, libraryItem, serveR2Audio, serveR2Image } from './media-library.js';
 import type { R2Storage } from './r2.js';
+import { wakeCommunityNotifications } from './community-notifications.js';
 
 export const COMMUNITY_CATEGORIES = [
   'Prière',
@@ -720,6 +721,7 @@ export async function postAdminCommunityMessage(
     [id, communityId, admin.user_id, admin.name || 'Administration Koinonia', body.trim()],
   );
   const row = res.rows[0]!;
+  wakeCommunityNotifications();
   return {
     id: String(row.id),
     communityId: String(row.community_id),
@@ -943,6 +945,7 @@ export async function postMobileMessageFromMember(
     [community.id, userId],
   );
   const msg = inserted.rows[0]!;
+  wakeCommunityNotifications();
   return mapCommunityMessageRow({ ...msg, sender_user_id: userId }, userId);
 }
 
@@ -1013,6 +1016,7 @@ export async function postMobileVoiceMessageFromMember(
     'UPDATE koinonia_community_members SET last_read_at = now() WHERE community_id = $1 AND user_id = $2',
     [community.id, userId],
   );
+  wakeCommunityNotifications();
   return mapCommunityMessageRow({ ...inserted.rows[0]!, sender_user_id: userId }, userId);
 }
 

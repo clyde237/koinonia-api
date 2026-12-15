@@ -5,7 +5,7 @@ import { networkFailureCode, ServiceUnavailableError } from './service-errors.js
 import { reportDevelopmentError } from './dev-diagnostics.js';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
-import { breakfastNotificationRoutes } from './breakfast-notification-routes.js';
+import { breakfastNotificationRoutes, communityNotificationRoutes } from './breakfast-notification-routes.js';
 import { secureHeaders } from 'hono/secure-headers';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -189,6 +189,7 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2, zernioC
   });
   app.get('/api/me/profile', async c => c.json(await getProfile(pool, c.get('userId'), config.API_URL)));
   app.route('/api/me/breakfast-notifications', breakfastNotificationRoutes(pool));
+  app.route('/api/me/community-notifications', communityNotificationRoutes(pool));
   app.put('/api/me/profile', async c => {
     if (!c.req.header('Content-Type')?.startsWith('application/json')) return c.json({ error: 'Format de requête invalide.' }, 415);
     const parsed = profileSchema.safeParse(await c.req.json().catch(() => null));
