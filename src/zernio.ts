@@ -226,6 +226,23 @@ export interface ZernioSdkLike {
     deletePost?(options: {
       path: { postId: string };
     }): Promise<RawSdkResponse<{ message?: string }>>;
+    getPost?(options: {
+      path: { postId: string };
+    }): Promise<RawSdkResponse<{
+      post?: {
+        _id?: string;
+        status?: string;
+        publishedAt?: string;
+        scheduledFor?: string;
+        platforms?: Array<{
+          platform?: string;
+          status?: string;
+          platformPostId?: string;
+          platformPostUrl?: string;
+          error?: string;
+        }>;
+      };
+    }>>;
   };
   analytics: {
     getFacebookPageInsights(options: {
@@ -896,6 +913,47 @@ export async function fetchFacebookPageAnalytics(
   }
 }
 
+export type ZernioPostSnapshot = {
+  status: 'published' | 'scheduled' | 'failed' | 'pending';
+  publishedAt: string | null;
+  platformPostId: string | null;
+  platformPostUrl: string | null;
+  errorMessage: string | null;
+};
+
+export async function getZernioPostSnapshot(
+  client: ZernioSdkLike,
+  postId: string,
+): Promise<ZernioPostSnapshot | null> {
+  if (!client.posts.getPost) {
+    return null;
+  }
+  try {
+    const data = await unwrapZernio(client.posts.getPost({ path: { postId } }));
+    const post = data.post;
+    if (!post) return null;
+    const fb = post.platforms?.find(p => p.platform === 'facebook') ?? post.platforms?.[0];
+    const rawStatus = fb?.status || post.status;
+    const status: ZernioPostSnapshot['status'] =
+      rawStatus === 'published'
+        ? 'published'
+        : rawStatus === 'scheduled'
+          ? 'scheduled'
+          : rawStatus === 'failed'
+            ? 'failed'
+            : 'pending';
+    return {
+      status,
+      publishedAt: post.publishedAt ?? null,
+      platformPostId: fb?.platformPostId ?? null,
+      platformPostUrl: fb?.platformPostUrl ?? null,
+      errorMessage: fb?.error ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function deleteZernioPost(client: ZernioSdkLike, postId: string): Promise<void> {
   if (!client.posts.deletePost) {
     return;
@@ -903,8 +961,17 @@ export async function deleteZernioPost(client: ZernioSdkLike, postId: string): P
   try {
     await unwrapZernio(client.posts.deletePost({ path: { postId } }));
   } catch (error) {
-    if (error instanceof ZernioIntegrationError && error.statusCode === 404) {
-      return;
+    if (error instanceof ZernioIntegrationError) {
+      if (error.statusCode === 404) {
+        return;
+      }
+      if (/published posts cannot be deleted|\/unpublish/i.test(error.message)) {
+        throw new ZernioIntegrationError(
+          'Cette diffusion a déjà été publiée sur Facebook et ne peut pas être désactivée.',
+          409,
+          'ALREADY_PUBLISHED',
+        );
+      }
     }
     throw error;
   }

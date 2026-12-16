@@ -157,6 +157,30 @@ function createFacebookMemoryFixture(role: 'administrator' | 'breakfast_editor' 
         fbPublications[idx] = updated;
         return { rows: [updated], rowCount: 1 };
       }
+      if (normalized.startsWith('UPDATE koinonia_facebook_publications SET status = $2')) {
+        const [targetId, nextStatus, platformPostId, platformPostUrl, publishedAt, errorMessage] = params as [
+          string,
+          string,
+          string | null,
+          string | null,
+          string | null,
+          string | null,
+        ];
+        const idx = fbPublications.findIndex(p => p.id === targetId);
+        if (idx < 0) return { rows: [], rowCount: 0 };
+        const current = fbPublications[idx];
+        const updated = {
+          ...current,
+          status: nextStatus,
+          platform_post_id: platformPostId ?? current.platform_post_id,
+          platform_post_url: platformPostUrl ?? current.platform_post_url,
+          published_at: publishedAt ?? current.published_at,
+          error_message: errorMessage,
+          updated_at: new Date(),
+        };
+        fbPublications[idx] = updated;
+        return { rows: [updated], rowCount: 1 };
+      }
       if (normalized.startsWith('SELECT id, status, zernio_post_id FROM koinonia_facebook_publications WHERE id = $1')) {
         const targetId = String(params[0]);
         const found = fbPublications.find(p => p.id === targetId);
@@ -765,4 +789,76 @@ test('DELETE /api/admin/facebook/publications/:id deletes failed or cancelled di
   });
   assert.equal(delPublishedRes.status, 409);
   assert.equal(fbPublications.some(p => p.id === publishedId), true);
+});
+
+test('POST /api/admin/facebook/publications/:id/cancel syncs status to published when Zernio reports post already published', async () => {
+  const { pool, r2, adminAuth, fbPublications } = createFacebookMemoryFixture();
+  const zernio = createMockZernio();
+  zernio.client.posts.deletePost = async ({ path }) => {
+    return {
+      error: {
+        error: `Published posts cannot be deleted. To delete it from the platforms, use POST /v1/posts/${path.postId}/unpublish (not supported on Instagram, TikTok or Snapchat).`,
+      },
+      response: { status: 400 } as Response,
+    };
+  };
+  zernio.client.posts.getPost = async ({ path }) => ({
+    data: {
+      post: {
+        _id: path.postId,
+        status: 'published',
+        publishedAt: '2026-12-16T06:30:00.000Z',
+        platforms: [
+          {
+            platform: 'facebook',
+            status: 'published',
+            platformPostId: 'fb_synced_1',
+            platformPostUrl: 'https://facebook.com/page/posts/fb_synced_1',
+          },
+        ],
+      },
+    },
+  });
+
+  fbPublications.push({
+    id: 'pub-stale-scheduled',
+    breakfast_id: 'bf-1',
+    format_kind: 'reading',
+    zernio_post_id: '6b1996c79189054f2acbc75c',
+    account_id: 'acc-fb-1',
+    page_id: 'page-1',
+    platform_post_id: null,
+    platform_post_url: null,
+    content: 'Programmation déjà publiée',
+    media_type: 'image',
+    status: 'scheduled',
+    error_message: null,
+    scheduled_for: '2026-12-16T06:30:00.000Z',
+    published_at: null,
+    created_by: 'admin-1',
+    created_at: new Date(),
+    updated_at: new Date(),
+  });
+
+  const app = createApp({
+    config: createTestConfig(),
+    pool,
+    verifyIdentity: async () => 'user-1',
+    adminAuth,
+    r2,
+    zernioClient: zernio.client,
+  });
+
+  const cancelRes = await app.request('/api/admin/facebook/publications/pub-stale-scheduled/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: '{}',
+  });
+  assert.equal(cancelRes.status, 409);
+  const cancelBody = await cancelRes.json() as { error: string };
+  assert.match(cancelBody.error, /déjà été publiée/i);
+
+  const updated = fbPublications.find(p => p.id === 'pub-stale-scheduled');
+  assert.equal(updated?.status, 'published');
+  assert.equal(updated?.platform_post_url, 'https://facebook.com/page/posts/fb_synced_1');
 });

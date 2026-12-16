@@ -133,7 +133,7 @@ export function adminFacebookRoutes(services: {
   });
 
   router.get('/publications', async c => {
-    const items = await listFacebookPublications(pool, 50);
+    const items = await listFacebookPublications(pool, 50, resolveClient());
     return c.json({ items });
   });
 

@@ -10,6 +10,7 @@ import {
   createZernioClient,
   deleteZernioPost,
   discoverFacebookAccountsAndPages,
+  getZernioPostSnapshot,
   resolveBreakfastMediaDirectUrl,
   ZernioIntegrationError,
   type ZernioSdkLike,
@@ -255,7 +256,53 @@ export async function insertManualFacebookPublication(
   return mapPublicationRow(res.rows[0] as Record<string, unknown>);
 }
 
-export async function listFacebookPublications(pool: Database, limit = 50): Promise<FacebookPublicationRecord[]> {
+async function syncPublicationStatusFromZernio(
+  pool: Database,
+  client: ZernioSdkLike,
+  item: FacebookPublicationRecord,
+  fallbackStatus?: 'published',
+): Promise<FacebookPublicationRecord> {
+  if (!item.zernioPostId) return item;
+  const snapshot = await getZernioPostSnapshot(client, item.zernioPostId);
+  const nextStatus = snapshot?.status ?? fallbackStatus;
+  if (!nextStatus || (nextStatus !== 'published' && nextStatus !== 'failed')) {
+    return item;
+  }
+  const publishedAt =
+    nextStatus === 'published'
+      ? (snapshot?.publishedAt ?? item.publishedAt ?? new Date().toISOString())
+      : item.publishedAt;
+  const platformPostId = snapshot?.platformPostId ?? item.platformPostId;
+  const platformPostUrl = snapshot?.platformPostUrl ?? item.platformPostUrl;
+  const errorMessage = nextStatus === 'failed' ? (snapshot?.errorMessage ?? item.errorMessage) : null;
+
+  await pool.query(
+    `UPDATE koinonia_facebook_publications
+     SET status = $2,
+         platform_post_id = COALESCE($3, platform_post_id),
+         platform_post_url = COALESCE($4, platform_post_url),
+         published_at = COALESCE($5, published_at),
+         error_message = $6,
+         updated_at = now()
+     WHERE id = $1`,
+    [item.id, nextStatus, platformPostId, platformPostUrl, publishedAt, errorMessage],
+  );
+
+  return {
+    ...item,
+    status: nextStatus,
+    platformPostId,
+    platformPostUrl,
+    publishedAt,
+    errorMessage,
+  };
+}
+
+export async function listFacebookPublications(
+  pool: Database,
+  limit = 50,
+  client?: ZernioSdkLike | null,
+): Promise<FacebookPublicationRecord[]> {
   try {
     const res = await pool.query(
       `SELECT p.*, b.title AS breakfast_title
@@ -266,7 +313,40 @@ export async function listFacebookPublications(pool: Database, limit = 50): Prom
       [Math.min(Math.max(limit, 1), 100)],
       { retryRead: true },
     );
-    return (res.rows ?? []).map(row => mapPublicationRow(row as Record<string, unknown>));
+    const items = (res.rows ?? []).map(row => mapPublicationRow(row as Record<string, unknown>));
+    if (!client?.posts?.getPost) {
+      return items;
+    }
+
+    const nowMs = Date.now();
+    const candidates = items
+      .filter((item) => {
+        if ((item.status !== 'scheduled' && item.status !== 'pending') || !item.zernioPostId) {
+          return false;
+        }
+        if (!item.scheduledFor) return true;
+        const scheduledMs = Date.parse(item.scheduledFor);
+        return Number.isNaN(scheduledMs) || scheduledMs <= nowMs;
+      })
+      .slice(0, 10);
+
+    if (!candidates.length) {
+      return items;
+    }
+
+    const syncedById = new Map<string, FacebookPublicationRecord>();
+    await Promise.all(
+      candidates.map(async (item) => {
+        try {
+          const updated = await syncPublicationStatusFromZernio(pool, client, item);
+          syncedById.set(item.id, updated);
+        } catch {
+          // Ne jamais bloquer l'affichage de l'historique si la synchronisation distante échoue.
+        }
+      }),
+    );
+
+    return items.map((item) => syncedById.get(item.id) ?? item);
   } catch (error) {
     if ((error as { code?: string }).code === '42P01') return [];
     throw error;
@@ -313,7 +393,18 @@ export async function cancelFacebookPublication(
         400,
       );
     }
-    await deleteZernioPost(client, zernioPostId);
+    try {
+      await deleteZernioPost(client, zernioPostId);
+    } catch (error) {
+      if (error instanceof ZernioIntegrationError && error.code === 'ALREADY_PUBLISHED') {
+        await syncPublicationStatusFromZernio(pool, client, mapPublicationRow(row), 'published');
+        throw new FacebookPublicationError(
+          'Cette diffusion a déjà été publiée sur Facebook et ne peut pas être désactivée.',
+          409,
+        );
+      }
+      throw error;
+    }
   }
 
   const updatedRes = await pool.query(
