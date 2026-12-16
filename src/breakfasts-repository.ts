@@ -40,7 +40,7 @@ export type DbBreakfastRow = {
 export type BreakfastFacebookPublicationSummary = {
   id: string;
   formatKind: 'video' | 'reading' | 'manual';
-  status: 'published' | 'scheduled' | 'failed' | 'pending';
+  status: 'published' | 'scheduled' | 'failed' | 'pending' | 'cancelled';
   platformPostUrl: string | null;
   errorMessage: string | null;
   publishedAt: string | null;
