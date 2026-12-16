@@ -223,6 +223,9 @@ export interface ZernioSdkLike {
         }>;
       };
     }>>;
+    deletePost?(options: {
+      path: { postId: string };
+    }): Promise<RawSdkResponse<{ message?: string }>>;
   };
   analytics: {
     getFacebookPageInsights(options: {
@@ -890,5 +893,19 @@ export async function fetchFacebookPageAnalytics(
       };
     }
     throw normalized;
+  }
+}
+
+export async function deleteZernioPost(client: ZernioSdkLike, postId: string): Promise<void> {
+  if (!client.posts.deletePost) {
+    return;
+  }
+  try {
+    await unwrapZernio(client.posts.deletePost({ path: { postId } }));
+  } catch (error) {
+    if (error instanceof ZernioIntegrationError && error.statusCode === 404) {
+      return;
+    }
+    throw error;
   }
 }

@@ -8,6 +8,7 @@ import {
   buildBreakfastFacebookVideoContent,
   createFacebookPost,
   createZernioClient,
+  deleteZernioPost,
   discoverFacebookAccountsAndPages,
   resolveBreakfastMediaDirectUrl,
   ZernioIntegrationError,
@@ -15,7 +16,17 @@ import {
 } from './zernio.js';
 
 export type FacebookFormatKind = 'video' | 'reading' | 'manual';
-export type FacebookPublicationStatus = 'published' | 'scheduled' | 'failed' | 'pending';
+export type FacebookPublicationStatus = 'published' | 'scheduled' | 'failed' | 'pending' | 'cancelled';
+
+export class FacebookPublicationError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'FacebookPublicationError';
+    this.statusCode = statusCode;
+  }
+}
 
 export type FacebookSettingsRecord = {
   accountId: string | null;
@@ -260,6 +271,64 @@ export async function listFacebookPublications(pool: Database, limit = 50): Prom
     if ((error as { code?: string }).code === '42P01') return [];
     throw error;
   }
+}
+
+export async function cancelFacebookPublication(
+  pool: Database,
+  client: ZernioSdkLike | null,
+  publicationId: string,
+): Promise<FacebookPublicationRecord> {
+  const existingRes = await pool.query(
+    `SELECT p.*, b.title AS breakfast_title
+     FROM koinonia_facebook_publications p
+     LEFT JOIN koinonia_breakfasts b ON b.id = p.breakfast_id
+     WHERE p.id = $1
+     LIMIT 1`,
+    [publicationId],
+    { retryRead: true },
+  );
+
+  const row = existingRes.rows[0] as Record<string, unknown> | undefined;
+  if (!row) {
+    throw new FacebookPublicationError('Diffusion introuvable.', 404);
+  }
+
+  const currentStatus = String(row.status) as FacebookPublicationStatus;
+  if (currentStatus === 'published') {
+    throw new FacebookPublicationError(
+      'Cette diffusion a déjà été publiée sur Facebook et ne peut pas être désactivée.',
+      409,
+    );
+  }
+
+  if (currentStatus === 'cancelled') {
+    return mapPublicationRow(row);
+  }
+
+  const zernioPostId = typeof row.zernio_post_id === 'string' ? row.zernio_post_id.trim() : '';
+  if (zernioPostId) {
+    if (!client) {
+      throw new FacebookPublicationError(
+        'Le service de diffusion Facebook n’est pas encore configuré sur le serveur.',
+        400,
+      );
+    }
+    await deleteZernioPost(client, zernioPostId);
+  }
+
+  const updatedRes = await pool.query(
+    `UPDATE koinonia_facebook_publications
+     SET status = 'cancelled',
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [publicationId],
+  );
+  const updatedRow = updatedRes.rows[0] as Record<string, unknown>;
+  if (row.breakfast_title !== undefined) {
+    updatedRow.breakfast_title = row.breakfast_title;
+  }
+  return mapPublicationRow(updatedRow);
 }
 
 export async function getFacebookPublicationsForBreakfastIds(

@@ -134,10 +134,28 @@ function createFacebookMemoryFixture(role: 'administrator' | 'breakfast_editor' 
         return { rows: [row], rowCount: 1 };
       }
       if (normalized.startsWith('SELECT p.*, b.title AS breakfast_title FROM koinonia_facebook_publications')) {
+        if (normalized.includes('WHERE p.id = $1')) {
+          const targetId = String(params[0]);
+          const found = fbPublications.find(p => p.id === targetId);
+          return {
+            rows: found
+              ? [{ ...found, breakfast_title: found.breakfast_id ? (breakfastRows.get(found.breakfast_id)?.title ?? null) : null }]
+              : [],
+            rowCount: found ? 1 : 0,
+          };
+        }
         const list = [...fbPublications]
           .reverse()
           .map(p => ({ ...p, breakfast_title: p.breakfast_id ? (breakfastRows.get(p.breakfast_id)?.title ?? null) : null }));
         return { rows: list, rowCount: list.length };
+      }
+      if (normalized.startsWith("UPDATE koinonia_facebook_publications SET status = 'cancelled'")) {
+        const targetId = String(params[0]);
+        const idx = fbPublications.findIndex(p => p.id === targetId);
+        if (idx < 0) return { rows: [], rowCount: 0 };
+        const updated = { ...fbPublications[idx], status: 'cancelled', updated_at: new Date() };
+        fbPublications[idx] = updated;
+        return { rows: [updated], rowCount: 1 };
       }
       if (normalized.startsWith('SELECT * FROM koinonia_facebook_publications WHERE breakfast_id = ANY')) {
         const ids = new Set((params[0] as string[]) ?? []);
@@ -227,6 +245,7 @@ function createMockZernio() {
     body: Parameters<ZernioSdkLike['posts']['createPost']>[0]['body'];
     headers?: { 'Idempotency-Key'?: string };
   }> = [];
+  const deletedPostIds: string[] = [];
   let selectedPage = 'page-1';
   let analytics402 = false;
 
@@ -261,6 +280,10 @@ function createMockZernio() {
             },
           },
         };
+      },
+      async deletePost({ path }) {
+        deletedPostIds.push(path.postId);
+        return { data: { message: 'Post deleted' } };
       },
     },
     connect: {
@@ -309,6 +332,10 @@ function createMockZernio() {
             },
           },
         };
+      },
+      async deletePost({ path }) {
+        deletedPostIds.push(path.postId);
+        return { data: { message: 'Post deleted' } };
       },
     },
     analytics: {
@@ -359,12 +386,17 @@ function createMockZernio() {
           },
         };
       },
+      async deletePost({ path }) {
+        deletedPostIds.push(path.postId);
+        return { data: { message: 'Post deleted' } };
+      },
     },
   };
 
   return {
     client,
     createdPosts,
+    deletedPostIds,
     setAnalytics402(value: boolean) { analytics402 = value; },
   };
 }
@@ -599,4 +631,66 @@ test('Facebook Page Analytics endpoint returns metrics and handles 402 plan rest
   const addonBody = await addonRes.json() as { analyticsAvailable: boolean; unavailableReason: string };
   assert.equal(addonBody.analyticsAvailable, false);
   assert.equal(addonBody.unavailableReason, 'addon_required');
+});
+
+test('POST /api/admin/facebook/publications/:id/cancel cancels scheduled post on Zernio and rejects published posts', async () => {
+  const { pool, r2, adminAuth } = createFacebookMemoryFixture();
+  const zernio = createMockZernio();
+  const app = createApp({
+    config: createTestConfig(),
+    pool,
+    verifyIdentity: async () => 'user-1',
+    adminAuth,
+    r2,
+    zernioClient: zernio.client,
+  });
+
+  const scheduledRes = await app.request('/api/admin/facebook/posts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: JSON.stringify({
+      content: 'Diffusion programmée test',
+      scheduledFor: '2026-12-20T06:30:00+01:00',
+    }),
+  });
+  assert.equal(scheduledRes.status, 201);
+  const scheduledBody = await scheduledRes.json() as {
+    publications: Array<{ id: string; status: string; zernioPostId: string | null }>;
+  };
+  const scheduledId = scheduledBody.publications[0].id;
+  const scheduledZernioId = scheduledBody.publications[0].zernioPostId;
+  assert.equal(scheduledBody.publications[0].status, 'scheduled');
+  assert.ok(scheduledZernioId);
+
+  const cancelRes = await app.request(`/api/admin/facebook/publications/${encodeURIComponent(scheduledId)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: '{}',
+  });
+  assert.equal(cancelRes.status, 200);
+  const cancelBody = await cancelRes.json() as { publication: { id: string; status: string } };
+  assert.equal(cancelBody.publication.id, scheduledId);
+  assert.equal(cancelBody.publication.status, 'cancelled');
+  assert.deepEqual(zernio.deletedPostIds, [scheduledZernioId]);
+
+  const publishedRes = await app.request('/api/admin/facebook/posts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: JSON.stringify({ content: 'Déjà publié sur Facebook' }),
+  });
+  assert.equal(publishedRes.status, 201);
+  const publishedBody = await publishedRes.json() as {
+    publications: Array<{ id: string; status: string }>;
+  };
+  const publishedId = publishedBody.publications[0].id;
+  assert.equal(publishedBody.publications[0].status, 'published');
+
+  const rejectRes = await app.request(`/api/admin/facebook/publications/${encodeURIComponent(publishedId)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: '{}',
+  });
+  assert.equal(rejectRes.status, 409);
+  const rejectBody = await rejectRes.json() as { error: string };
+  assert.match(rejectBody.error, /déjà été publiée/i);
 });

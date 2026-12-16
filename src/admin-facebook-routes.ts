@@ -5,6 +5,8 @@ import { queryDbBreakfastById } from './breakfasts-repository.js';
 import type { Config } from './config.js';
 import type { Database } from './db.js';
 import {
+  cancelFacebookPublication,
+  FacebookPublicationError,
   insertManualFacebookPublication,
   listFacebookPublications,
   publishBreakfastToFacebook,
@@ -132,6 +134,26 @@ export function adminFacebookRoutes(services: {
   router.get('/publications', async c => {
     const items = await listFacebookPublications(pool, 50);
     return c.json({ items });
+  });
+
+  router.post('/publications/:id/cancel', async c => {
+    const publicationId = c.req.param('id')?.trim();
+    if (!publicationId) {
+      return c.json({ error: 'Identifiant de diffusion invalide.' }, 400);
+    }
+    const client = resolveClient();
+    try {
+      const publication = await cancelFacebookPublication(pool, client, publicationId);
+      return c.json({ publication });
+    } catch (error) {
+      if (error instanceof FacebookPublicationError) {
+        return c.json({ error: error.message }, error.statusCode as 400 | 404 | 409);
+      }
+      if (error instanceof ZernioIntegrationError) {
+        return c.json({ error: error.message, code: error.code }, error.statusCode as 400 | 401 | 403 | 429 | 502);
+      }
+      throw error;
+    }
   });
 
   router.post('/posts', async c => {
