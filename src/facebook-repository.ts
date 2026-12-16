@@ -331,6 +331,50 @@ export async function cancelFacebookPublication(
   return mapPublicationRow(updatedRow);
 }
 
+export async function deleteFacebookPublication(
+  pool: Database,
+  client: ZernioSdkLike | null,
+  publicationId: string,
+): Promise<void> {
+  const existingRes = await pool.query(
+    `SELECT id, status, zernio_post_id
+     FROM koinonia_facebook_publications
+     WHERE id = $1
+     LIMIT 1`,
+    [publicationId],
+    { retryRead: true },
+  );
+
+  const row = existingRes.rows[0] as Record<string, unknown> | undefined;
+  if (!row) {
+    throw new FacebookPublicationError('Diffusion introuvable.', 404);
+  }
+
+  const currentStatus = String(row.status) as FacebookPublicationStatus;
+  if (currentStatus === 'published') {
+    throw new FacebookPublicationError(
+      'Impossible de supprimer une diffusion déjà publiée sur Facebook.',
+      409,
+    );
+  }
+
+  const zernioPostId = typeof row.zernio_post_id === 'string' ? row.zernio_post_id.trim() : '';
+  if (zernioPostId && currentStatus !== 'cancelled' && currentStatus !== 'failed') {
+    if (!client) {
+      throw new FacebookPublicationError(
+        'Le service de diffusion Facebook n’est pas encore configuré sur le serveur.',
+        400,
+      );
+    }
+    await deleteZernioPost(client, zernioPostId);
+  }
+
+  await pool.query(
+    'DELETE FROM koinonia_facebook_publications WHERE id = $1',
+    [publicationId],
+  );
+}
+
 export async function getFacebookPublicationsForBreakfastIds(
   pool: Database,
   breakfastIds: string[],

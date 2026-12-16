@@ -6,6 +6,7 @@ import type { Config } from './config.js';
 import type { Database } from './db.js';
 import {
   cancelFacebookPublication,
+  deleteFacebookPublication,
   FacebookPublicationError,
   insertManualFacebookPublication,
   listFacebookPublications,
@@ -145,6 +146,26 @@ export function adminFacebookRoutes(services: {
     try {
       const publication = await cancelFacebookPublication(pool, client, publicationId);
       return c.json({ publication });
+    } catch (error) {
+      if (error instanceof FacebookPublicationError) {
+        return c.json({ error: error.message }, error.statusCode as 400 | 404 | 409);
+      }
+      if (error instanceof ZernioIntegrationError) {
+        return c.json({ error: error.message, code: error.code }, error.statusCode as 400 | 401 | 403 | 429 | 502);
+      }
+      throw error;
+    }
+  });
+
+  router.delete('/publications/:id', async c => {
+    const publicationId = c.req.param('id')?.trim();
+    if (!publicationId) {
+      return c.json({ error: 'Identifiant de diffusion invalide.' }, 400);
+    }
+    const client = resolveClient();
+    try {
+      await deleteFacebookPublication(pool, client, publicationId);
+      return c.json({ ok: true });
     } catch (error) {
       if (error instanceof FacebookPublicationError) {
         return c.json({ error: error.message }, error.statusCode as 400 | 404 | 409);

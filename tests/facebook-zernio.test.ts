@@ -157,6 +157,20 @@ function createFacebookMemoryFixture(role: 'administrator' | 'breakfast_editor' 
         fbPublications[idx] = updated;
         return { rows: [updated], rowCount: 1 };
       }
+      if (normalized.startsWith('SELECT id, status, zernio_post_id FROM koinonia_facebook_publications WHERE id = $1')) {
+        const targetId = String(params[0]);
+        const found = fbPublications.find(p => p.id === targetId);
+        return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+      }
+      if (normalized.startsWith('DELETE FROM koinonia_facebook_publications WHERE id = $1')) {
+        const targetId = String(params[0]);
+        const idx = fbPublications.findIndex(p => p.id === targetId);
+        if (idx >= 0) {
+          fbPublications.splice(idx, 1);
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
       if (normalized.startsWith('SELECT * FROM koinonia_facebook_publications WHERE breakfast_id = ANY')) {
         const ids = new Set((params[0] as string[]) ?? []);
         const list = fbPublications.filter(p => p.breakfast_id && ids.has(p.breakfast_id));
@@ -693,4 +707,62 @@ test('POST /api/admin/facebook/publications/:id/cancel cancels scheduled post on
   assert.equal(rejectRes.status, 409);
   const rejectBody = await rejectRes.json() as { error: string };
   assert.match(rejectBody.error, /déjà été publiée/i);
+});
+
+test('DELETE /api/admin/facebook/publications/:id deletes failed or cancelled diffusions and rejects published ones', async () => {
+  const { pool, r2, adminAuth, fbPublications } = createFacebookMemoryFixture();
+  const zernio = createMockZernio();
+  const app = createApp({
+    config: createTestConfig(),
+    pool,
+    verifyIdentity: async () => 'user-1',
+    adminAuth,
+    r2,
+    zernioClient: zernio.client,
+  });
+
+  fbPublications.push({
+    id: 'pub-failed-1',
+    breakfast_id: 'bf-1',
+    format_kind: 'video',
+    zernio_post_id: null,
+    account_id: null,
+    page_id: null,
+    platform_post_id: null,
+    platform_post_url: null,
+    content: 'Échec test',
+    media_type: 'video',
+    status: 'failed',
+    error_message: 'Aucune page Facebook connectée',
+    scheduled_for: null,
+    published_at: null,
+    created_by: 'admin-1',
+    created_at: new Date(),
+    updated_at: new Date(),
+  });
+
+  const delFailedRes = await app.request('/api/admin/facebook/publications/pub-failed-1', {
+    method: 'DELETE',
+    headers: { Origin: 'http://localhost:5173' },
+  });
+  assert.equal(delFailedRes.status, 200);
+  assert.equal(fbPublications.some(p => p.id === 'pub-failed-1'), false);
+
+  const publishedRes = await app.request('/api/admin/facebook/posts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: JSON.stringify({ content: 'Publication active' }),
+  });
+  assert.equal(publishedRes.status, 201);
+  const publishedBody = await publishedRes.json() as {
+    publications: Array<{ id: string }>;
+  };
+  const publishedId = publishedBody.publications[0].id;
+
+  const delPublishedRes = await app.request(`/api/admin/facebook/publications/${encodeURIComponent(publishedId)}`, {
+    method: 'DELETE',
+    headers: { Origin: 'http://localhost:5173' },
+  });
+  assert.equal(delPublishedRes.status, 409);
+  assert.equal(fbPublications.some(p => p.id === publishedId), true);
 });
