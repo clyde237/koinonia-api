@@ -90,3 +90,28 @@ test('Bible API - cron job should generate and verify daily verses ahead', () =>
     assert.ok(item.bookName);
   }
 });
+
+test('Bible API - should support NKJV English books, chapters, search, and daily verse', () => {
+  const books = getBibleBooks('nkjv');
+  assert.equal(books.length, 66);
+  assert.equal(books[0].id, 'genese');
+  assert.equal(books[0].name, 'Genesis');
+  assert.equal(books[65].name, 'Revelation');
+
+  const john15 = getBibleChapter('jean', 15, 'nkjv');
+  assert.ok(john15);
+  assert.equal(john15.book.name, 'John');
+  assert.equal(john15.version, 'nkjv');
+  assert.equal(john15.versionName, 'New King James Version');
+  assert.match(john15.verses[4].text, /I am the vine, you are the branches/i);
+
+  const hits = searchBible('vine branches', { version: 'nkjv' });
+  assert.ok(hits.total > 0);
+  assert.ok(hits.hits.some(h => h.book_id === 'jean' && h.chapter === 15));
+
+  const dailyEn = getDailyVerse('2026-12-25', false, 'nkjv');
+  assert.equal(dailyEn.date, '2026-12-25');
+  assert.equal(dailyEn.version, 'nkjv');
+  assert.equal(dailyEn.versionName, 'New King James Version');
+  assert.ok(dailyEn.text.length >= 20);
+});

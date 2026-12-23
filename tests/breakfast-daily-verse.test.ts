@@ -36,14 +36,15 @@ function createBreakfastVerseFixture() {
           id, title, summary, body, prayer, author, scripture_ref, scripture_text, tags,
           format, status, published_on, publish_time, duration_seconds, actor,
           video_key, audio_key, pdf_key, thumbnail_key, cover_key, video_size_bytes, video_original_bytes,
-          p22, p23,
+          p22, p23, p24,
         ] = params as [
           string, string, string, string, string, string, string, string, string[],
           DbBreakfastRow['format'], DbBreakfastRow['status'], string | null, string, number, string,
           string | null, string | null, string | null, string | null, string | null, number, number,
-          unknown, unknown,
+          unknown, unknown, unknown,
         ];
         const daily_verse_ref = isUpdate ? String(p23 ?? '') : String(p22 ?? '');
+        const daily_verse_ref_en = isUpdate ? String(p24 ?? '') : String(p23 ?? '');
         const now = new Date();
         const current = rows.get(id);
         const row: DbBreakfastRow = {
@@ -51,6 +52,7 @@ function createBreakfastVerseFixture() {
           format, status, published_on, publish_time, duration_seconds,
           video_key, audio_key, pdf_key, thumbnail_key, cover_key, video_size_bytes, video_original_bytes,
           daily_verse_ref,
+          daily_verse_ref_en,
           created_by: current?.created_by ?? actor,
           updated_by: actor,
           created_at: current?.created_at ?? now,
@@ -111,6 +113,14 @@ test('parseBibleReference and resolveBibleVerseReference support French book nam
   assert.equal(resolveBibleVerseReference('Psaumes 23'), null);
   assert.equal(resolveBibleVerseReference('Jean 99:99'), null);
   assert.equal(resolveBibleVerseReference('LivreInexistant 1:1'), null);
+
+  const resolvedEn = resolveBibleVerseReference('2 Corinthians 5:17', 'nkjv');
+  assert.ok(resolvedEn);
+  assert.equal(resolvedEn.bookId, '2corinthiens');
+  assert.equal(resolvedEn.bookName, '2 Corinthians');
+  assert.equal(resolvedEn.version, 'nkjv');
+  assert.equal(resolvedEn.versionName, 'New King James Version');
+  assert.match(resolvedEn.text, /new creation/i);
 });
 
 test('Breakfast API validates dailyVerseRef, normalizes it, and exposes resolved dailyVerse on public catalogue', async () => {
@@ -140,12 +150,16 @@ test('Breakfast API validates dailyVerseRef, normalizes it, and exposes resolved
       publishTime: '06:00',
       scriptureRef: '2cor5: 10-21',
       dailyVerseRef: '2cor5:17',
+      dailyVerseRefEn: '2 Cor 5:17',
       text: 'Méditation basée sur 2 Corinthiens 5:10-21.',
     }),
   });
   assert.equal(createRes.status, 201, await createRes.clone().text());
   const createdBody = await createRes.json();
   assert.equal(createdBody.item.dailyVerseRef, '2 Corinthiens 5:17');
+  assert.equal(createdBody.item.dailyVerseRefEn, '2 Corinthians 5:17');
+  assert.equal(createdBody.item.dailyVerseEn.versionName, 'New King James Version');
+  assert.match(createdBody.item.dailyVerseEn.text, /new creation/i);
   assert.equal(createdBody.item.scriptureRef, '2cor5: 10-21');
   assert.equal(createdBody.item.dailyVerse.bookId, '2corinthiens');
   assert.equal(createdBody.item.dailyVerse.chapter, 5);
@@ -155,6 +169,9 @@ test('Breakfast API validates dailyVerseRef, normalizes it, and exposes resolved
   assert.equal(todayRes.status, 200);
   const todayItem = await todayRes.json();
   assert.equal(todayItem.dailyVerseRef, '2 Corinthiens 5:17');
+  assert.equal(todayItem.dailyVerseRefEn, '2 Corinthians 5:17');
+  assert.equal(todayItem.dailyVerseEn.bookName, '2 Corinthians');
+  assert.match(todayItem.dailyVerseEn.text, /new creation/i);
   assert.equal(todayItem.scriptureRef, '2cor5: 10-21');
   assert.equal(todayItem.dailyVerse.bookId, '2corinthiens');
   assert.equal(todayItem.dailyVerse.chapter, 5);
