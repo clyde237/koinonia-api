@@ -23,6 +23,7 @@ import { isBreakfastMediaType, serveBreakfastMedia } from './breakfast-media.js'
 import { mobileCommunityRoutes } from './community-routes.js';
 import { mobileEventRoutes } from './event-routes.js';
 import { publicSuggestionRoutes } from './suggestion-routes.js';
+import { mobileLibraryRoutes } from './library-routes.js';
 import { MEDIA_FILE_LIMIT } from './media-library.js';
 import { createR2Storage, type R2Storage } from './r2.js';
 
@@ -54,7 +55,7 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2, zernioC
   const voiceUploadLimit = bodyLimit({ maxSize: 11 * 1024 * 1024, onError: c => c.json({ error: 'Le message vocal dépasse la limite autorisée (10 Mo max).' }, 413) });
   app.use('/api/*', async (c, next) => {
     if (c.req.method === 'POST' && c.req.path === '/api/admin/media') return next();
-    if (/^\/api\/admin\/breakfasts(?:\/|$)/.test(c.req.path) && c.req.header('Content-Type')?.startsWith('multipart/form-data')) {
+    if (/^\/api\/admin\/(?:breakfasts|library)(?:\/|$)/.test(c.req.path) && c.req.header('Content-Type')?.startsWith('multipart/form-data')) {
       return mediaUploadLimit(c, next);
     }
     if (c.req.method === 'POST' && c.req.path === '/api/suggestions' && c.req.header('Content-Type')?.startsWith('multipart/form-data')) {
@@ -167,6 +168,7 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2, zernioC
   app.route('/api/communities', mobileCommunityRoutes({ config, pool, verifyIdentity, r2: storage }));
   app.route('/api/events', mobileEventRoutes({ pool, r2: storage }));
   app.route('/api/suggestions', publicSuggestionRoutes({ config, pool, r2: storage }));
+  app.route('/api/library', mobileLibraryRoutes({ pool, verifyIdentity, r2: storage, dataDir: config.DATA_DIR }));
   app.route('/api/admin', adminRoutes({ config, pool, r2: storage, zernioClient, auth: adminAuth ?? (config.ADMIN_AUTH_SECRET ? createAdminAuth(config) : undefined) }));
 
   app.use('/api/me/*', async (c, next) => {

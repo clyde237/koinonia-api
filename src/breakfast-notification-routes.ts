@@ -36,12 +36,17 @@ export function breakfastNotificationRoutes(pool: Database) {
     const data = deviceSchema.safeParse(await c.req.json().catch(() => null));
     if (!data.success) return c.json({ error: 'Identifiant de notification invalide.' }, 400);
     const result = await pool.query(
-      `INSERT INTO koinonia_breakfast_push_devices (token, user_id)
-       SELECT $1, user_id FROM koinonia_profiles WHERE user_id = $2 AND onboarding_completed_at IS NOT NULL
+      `WITH ensured_profile AS (
+         INSERT INTO koinonia_profiles (user_id, data, onboarding_step)
+         VALUES ($2, '{}'::jsonb, 0)
+         ON CONFLICT (user_id) DO NOTHING
+       )
+       INSERT INTO koinonia_breakfast_push_devices (token, user_id)
+       VALUES ($1, $2)
        ON CONFLICT (token) DO UPDATE SET user_id = EXCLUDED.user_id`,
       [data.data.token, c.get('userId')],
     );
-    if (!result.rowCount) return c.json({ error: 'Terminez votre profil avant d’activer les notifications.' }, 403);
+    if (!result.rowCount) return c.json({ error: 'Impossible d’enregistrer cet appareil.' }, 500);
     return c.json({ registered: true });
   });
 
