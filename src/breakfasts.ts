@@ -20,6 +20,21 @@ export type BreakfastItem = {
     bookName: string;
     bookAbbr?: string;
     testament?: 'AT' | 'NT';
+    version?: string;
+    versionName?: string;
+  };
+  dailyVerseRefEn?: string;
+  dailyVerseEn?: {
+    id?: number;
+    bookId: string;
+    chapter: number;
+    number: number;
+    text: string;
+    bookName: string;
+    bookAbbr?: string;
+    testament?: 'AT' | 'NT';
+    version?: string;
+    versionName?: string;
   };
   author: string;
   tags: string[];

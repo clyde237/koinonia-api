@@ -68,16 +68,18 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2, zernioC
   });
   app.get('/health', c => c.json({ status: 'ok' }));
 
-  // Routes publiques Bible (Louis Segond 1910)
+  // Routes publiques Bible (Louis Segond 1910 et New King James Version)
+  const parseBibleVersion = (value?: string) => (value?.toLowerCase() === 'nkjv' ? 'nkjv' as const : 'lsg' as const);
+
   app.get('/api/bible/books', c => {
-    return c.json(getBibleBooks());
+    return c.json(getBibleBooks(parseBibleVersion(c.req.query('version'))));
   });
 
   app.get('/api/bible/chapters/:bookId/:chapter', c => {
     const bookId = c.req.param('bookId').toLowerCase();
     const chapter = parseInt(c.req.param('chapter'), 10);
     if (isNaN(chapter)) return c.json({ error: 'Numéro de chapitre invalide.' }, 400);
-    const data = getBibleChapter(bookId, chapter);
+    const data = getBibleChapter(bookId, chapter, parseBibleVersion(c.req.query('version')));
     if (!data) return c.json({ error: 'Chapitre ou livre introuvable.' }, 404);
     return c.json(data);
   });
@@ -88,12 +90,14 @@ export function createApp({ config, pool, verifyIdentity, adminAuth, r2, zernioC
     const bookId = c.req.query('bookId');
     const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!, 10) : 20;
     const offset = c.req.query('offset') ? parseInt(c.req.query('offset')!, 10) : 0;
-    return c.json(searchBible(q, { testament, bookId, limit, offset }));
+    const version = parseBibleVersion(c.req.query('version'));
+    return c.json(searchBible(q, { testament, bookId, limit, offset, version }));
   });
 
   app.get('/api/bible/daily', c => {
     const date = c.req.query('date');
-    return c.json(getDailyVerse(date));
+    const version = parseBibleVersion(c.req.query('version'));
+    return c.json(getDailyVerse(date, false, version));
   });
 
   // Les clients mobiles utilisent l'hôte qu'ils ont réellement contacté en développement.
