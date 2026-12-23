@@ -59,7 +59,7 @@ function derivativeKeys(videoKey: string) {
 
 export function libraryItem(object: { key: string; size: number; modifiedAt?: string }) {
   const format = classifyMedia(object.key);
-  if (!format || object.key.startsWith('library/previews/') || object.key.startsWith('suggestions/') ||
+  if (!format || object.key.startsWith('library/previews/') || object.key.startsWith('library/books/') || object.key.startsWith('suggestions/') ||
       object.key.startsWith('community-voices/') ||
       (/^(?:library\/video\/[^/]+\/_frame|breakfasts\/[^/]+\/thumbnail)\.jpg$/i).test(object.key)) return undefined;
   const legacy = /^breakfasts\/([^/]+)\/(?:video|audio|cover|document)(\.[a-z0-9]+)$/i.exec(object.key);

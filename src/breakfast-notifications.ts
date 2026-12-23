@@ -12,8 +12,8 @@ type Delivery = {
   ticket_id?: string;
 };
 
-type Ticket = { status?: string; id?: string; details?: { error?: string } };
-type Outcome = { breakfast_id: string; token: string; state: 'pending' | 'submitted' | 'done'; ticket_id?: string };
+type Ticket = { status?: string; id?: string; message?: string; details?: { error?: string } };
+type Outcome = { breakfast_id: string; token: string; state: 'pending' | 'submitted' | 'done'; ticket_id?: string; last_error?: string | null };
 
 export function wakeBreakfastNotifications() {
   for (const listener of listeners) listener();
@@ -61,9 +61,11 @@ async function saveOutcomes(pool: Database, outcomes: Outcome[], invalid: Set<st
   if (outcomes.length) {
     await pool.query(
       `UPDATE koinonia_breakfast_push_deliveries q
-       SET state = x.state, ticket_id = x.ticket_id,
+       SET state = x.state,
+           ticket_id = COALESCE(x.ticket_id, q.ticket_id),
+           last_error = COALESCE(x.last_error, q.last_error),
            next_attempt_at = now() + CASE WHEN x.state = 'submitted' THEN interval '15 minutes' ELSE interval '1 minute' END
-       FROM jsonb_to_recordset($1::jsonb) AS x(breakfast_id text, token text, state text, ticket_id text)
+       FROM jsonb_to_recordset($1::jsonb) AS x(breakfast_id text, token text, state text, ticket_id text, last_error text)
        WHERE q.breakfast_id = x.breakfast_id AND q.token = x.token`,
       [JSON.stringify(outcomes)],
     );
@@ -89,11 +91,13 @@ export async function sendBreakfastNotifications(pool: Database, accessToken?: s
     const invalid = new Set<string>();
     const outcomes = pending.map(({ breakfast_id, token }, index): Outcome => {
       const ticket = tickets[index];
-      if (ticket.status === 'ok' && ticket.id) return { breakfast_id, token, state: 'submitted', ticket_id: ticket.id };
+      if (ticket.status === 'ok' && ticket.id) return { breakfast_id, token, state: 'submitted', ticket_id: ticket.id, last_error: null };
       const code = ticket.details?.error;
+      const errDetail = code ? `${code}${ticket.message ? `: ${ticket.message}` : ''}` : (ticket.message ?? 'unknown_ticket_error');
       if (code === 'DeviceNotRegistered') invalid.add(token);
-      if (code === 'InvalidCredentials') console.error('[BREAKFAST-PUSH] Configuration des identifiants Expo requise.');
-      return { breakfast_id, token, state: code === 'MessageRateExceeded' ? 'pending' : 'done' };
+      if (code === 'InvalidCredentials') console.error('[BREAKFAST-PUSH] Configuration des identifiants Expo/FCM requise.');
+      else console.warn(`[BREAKFAST-PUSH] Refus ticket Expo (${errDetail})`);
+      return { breakfast_id, token, state: code === 'MessageRateExceeded' ? 'pending' : 'done', last_error: errDetail };
     });
     await saveOutcomes(pool, outcomes, invalid);
   }
@@ -105,7 +109,13 @@ export async function sendBreakfastNotifications(pool: Database, accessToken?: s
     const outcomes = submitted.flatMap(({ breakfast_id, token, ticket_id }): Outcome[] => {
       const receipt = ticket_id && receipts?.[ticket_id];
       if (!receipt) return [];
-      if (receipt.details?.error === 'DeviceNotRegistered') invalid.add(token);
+      const errCode = receipt.details?.error;
+      if (errCode === 'DeviceNotRegistered') invalid.add(token);
+      if (receipt.status === 'error') {
+        const errDetail = errCode ? `${errCode}${receipt.message ? `: ${receipt.message}` : ''}` : (receipt.message ?? 'receipt_error');
+        console.warn(`[BREAKFAST-PUSH] Échec livraison Expo (${errDetail})`);
+        return [{ breakfast_id, token, state: 'done', last_error: errDetail }];
+      }
       return [{ breakfast_id, token, state: 'done' }];
     });
     await saveOutcomes(pool, outcomes, invalid);

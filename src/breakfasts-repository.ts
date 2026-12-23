@@ -463,7 +463,9 @@ export async function insertBreakfast(
       (input.dailyVerseRef ?? '').trim(),
     ],
   );
-  return res.rows[0] as DbBreakfastRow;
+  const created = res.rows[0] as DbBreakfastRow;
+  if (created.status === 'published') wakeBreakfastNotifications();
+  return created;
 }
 
 export async function updateBreakfast(
@@ -525,7 +527,11 @@ export async function updateBreakfast(
       input.dailyVerseRef !== undefined ? input.dailyVerseRef.trim() : (current.daily_verse_ref ?? ''),
     ],
   );
-  return res.rows[0] as DbBreakfastRow | undefined;
+  const updated = res.rows[0] as DbBreakfastRow | undefined;
+  if (updated?.status === 'published' && current.status !== 'published') {
+    wakeBreakfastNotifications();
+  }
+  return updated;
 }
 
 export type MediaKeysPatch = {

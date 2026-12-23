@@ -9,6 +9,7 @@ import { adminCommunitiesRoutes, adminMembershipsRoutes, adminMembersRoutes } fr
 import { adminEventsRoutes } from './admin-events-routes.js';
 import { adminFacebookRoutes } from './admin-facebook-routes.js';
 import { adminSuggestionsRoutes } from './suggestion-routes.js';
+import { adminLibraryRoutes } from './library-routes.js';
 import { createR2Storage, type R2Storage } from './r2.js';
 import { adminMediaRoutes } from './media-routes.js';
 import type { ZernioSdkLike } from './zernio.js';
@@ -24,7 +25,7 @@ export function adminRoutes({ config, pool, auth, r2, zernioClient }: Services) 
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
       if (!config.origins.includes(c.req.header('Origin') ?? '')) return c.json({ error: 'Origine non autorisée.' }, 403);
       const contentType = c.req.header('Content-Type') ?? '';
-      const allowsMultipart = /^\/api\/admin\/breakfasts(?:\/|$)/.test(c.req.path);
+      const allowsMultipart = /^\/api\/admin\/(?:breakfasts|library)(?:\/|$)/.test(c.req.path);
       const streamsMedia = c.req.method === 'POST' && c.req.path === '/api/admin/media' && contentType === 'application/octet-stream';
       const validType = contentType.startsWith('application/json') || streamsMedia || (allowsMultipart && contentType.startsWith('multipart/form-data'));
       if (!validType && c.req.method !== 'DELETE') return c.json({ error: 'Format de requête invalide.' }, 415);
@@ -133,5 +134,6 @@ export function adminRoutes({ config, pool, auth, r2, zernioClient }: Services) 
   router.route('/members', adminMembersRoutes({ pool }));
   router.route('/events', adminEventsRoutes({ pool, r2: storage }));
   router.route('/suggestions', adminSuggestionsRoutes({ pool, r2: storage }));
+  router.route('/library', adminLibraryRoutes({ pool, r2: storage, dataDir: config.DATA_DIR }));
   return router;
 }
