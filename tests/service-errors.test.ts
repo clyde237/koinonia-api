@@ -18,6 +18,11 @@ test('network diagnostics find the underlying Neon error without using its messa
   assert.equal(networkFailureCode({ cause: new AggregateError([
     { code: 'ENETUNREACH' }, { code: 'ETIMEDOUT' },
   ]) }), 'ENETUNREACH');
+  const quotaError = Object.assign(
+    new Error('Server error (HTTP status 402): {"message":"Your account or project has exceeded the quota. Upgrade your plan to increase limits."}'),
+    { name: 'NeonDbError' },
+  );
+  assert.equal(networkFailureCode(quotaError), 'NEON_QUOTA_EXCEEDED');
 });
 
 test('a designated read recovers from one connection failure', async t => {
