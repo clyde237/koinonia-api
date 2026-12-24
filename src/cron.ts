@@ -162,7 +162,7 @@ export function startBreakfastPublishScheduler(
         }
       } catch (err) {
         console.error('[CRON-BREAKFAST] Erreur lors de la publication programmée :', err);
-        if (active) timer = setTimeout(() => { void arm(); }, 60_000);
+        if (active) timer = setTimeout(() => { void arm(); }, 15 * 60_000);
       } finally {
         inFlight = null;
         if (dirty && active) {

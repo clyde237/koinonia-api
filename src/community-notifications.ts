@@ -159,11 +159,11 @@ export function startCommunityNotificationWorker(pool: Database, accessToken?: s
     if (running) { wakeRequested = true; return; }
     clearTimeout(timer);
     running = true;
-    let delay = 5 * 60_000;
+    let delay = 6 * 60 * 60_000;
     try {
       if (await sendCommunityNotifications(pool, accessToken)) wakeRequested = true;
     } catch (error) {
-      delay = 60_000;
+      delay = 15 * 60_000;
       const code = (error as { code?: string }).code;
       if (code !== '42P01') console.error('[COMMUNITY-PUSH]', code ?? 'Synchronisation des notifications interrompue.');
     } finally {

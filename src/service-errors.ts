@@ -1,4 +1,4 @@
-type Failure = { code?: unknown; name?: unknown; cause?: unknown; sourceError?: unknown; errors?: unknown };
+type Failure = { code?: unknown; name?: unknown; message?: unknown; cause?: unknown; sourceError?: unknown; errors?: unknown };
 const networkCodes = new Set([
   'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNRESET', 'ECONNREFUSED',
   'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
@@ -12,6 +12,13 @@ export function networkFailureCode(error: unknown, depth = 0): string | undefine
   if (typeof failure.code === 'string' && networkCodes.has(failure.code)) return failure.code;
   if (failure.name === 'TimeoutError') return 'ETIMEDOUT';
   if (failure.name === 'AbortError') return 'REQUEST_ABORTED';
+  if (
+    failure.name === 'NeonDbError' &&
+    typeof failure.message === 'string' &&
+    /HTTP status 402|exceeded the quota/i.test(failure.message)
+  ) {
+    return 'NEON_QUOTA_EXCEEDED';
+  }
   for (const nested of [failure.sourceError, failure.cause, ...(Array.isArray(failure.errors) ? failure.errors : [])]) {
     const code = networkFailureCode(nested, depth + 1);
     if (code) return code;
